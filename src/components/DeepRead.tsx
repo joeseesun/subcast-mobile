@@ -3,6 +3,7 @@ import { BookOpen, ExternalLink } from "lucide-react";
 import { SkeletonArticle } from "./Skeleton";
 import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
 import { ReadPrefsButton } from "./ReadPrefs";
+import { ExportArticlePDF } from "./ExportArticlePDF";
 import { markSentences } from "../lib/sentences";
 import { useReadAlong } from "../lib/readAlong";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -50,7 +51,8 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
   }, [ep.id]);
   useEffect(() => { if (html === null) onMissing?.(); }, [html]);
   // Each sentence marked, so 朗读 can highlight it and a tap can read from it.
-  const marked = useMemo(() => (html ? markSentences(sanitize(html)) : { html: "", sentences: [] }), [html]);
+  const sanitized = useMemo(() => html ? sanitize(html) : "", [html]);
+  const marked = useMemo(() => sanitized ? markSentences(sanitized) : { html: "", sentences: [] }, [sanitized]);
   const owner = `deep:${ep.id}`;
   const article = useRef<HTMLElement>(null);
   const reading = useReadAlongPage(owner, article);
@@ -64,6 +66,7 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
         <span className="spacer" />
         <ReadAlongControls owner={owner} sentences={marked.sentences} />
         <ReadPrefsButton />
+        <ExportArticlePDF title={`${ep.title} · ${t("精读")}`} content={() => sanitized} compact />
         {ep.link && <button className="icon-btn" title={t("在网页中打开")} onClick={() => openUrl(ep.link!)}><ExternalLink size={14} /></button>}
       </div>
       <article

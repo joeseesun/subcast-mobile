@@ -45,7 +45,7 @@ function remember(owner: string, index: number | null) {
 function synth(text: string): Promise<Spoken> {
   const s = useStore.getState().settings;
   const svc = serviceOf(s);
-  const key = `${svc.id}|${svc.voice}|${svc.model}|${s.ttsRate}|${text}`;
+  const key = JSON.stringify([svc.id, svc.baseUrl, svc.voice, svc.model, svc.resource, s.ttsRate, text]);
   let p = cache.get(key);
   if (!p) {
     p = synthesize(text);
@@ -101,10 +101,10 @@ async function playFrom(i: number) {
     }
     if (i + 1 < sentences.length) synth(sentences[i + 1]).catch(() => {});
     const el = new Audio(spoken.url);
-    el.playbackRate = spoken.playbackRate;
+    el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
     audio = el;
     let marks: Mark[] = [];
-    el.onloadedmetadata = () => { marks = estimateMarks(text, el.duration); };
+    el.onloadedmetadata = () => { el.playbackRate = spoken.playbackRate; marks = estimateMarks(text, el.duration); };
     el.onended = () => { set({ spoken: text.length }); if (g === gen) void playFrom(i + 1); };
     el.onerror = () => fail(new Error(t("音频播放失败")));
     await el.play();

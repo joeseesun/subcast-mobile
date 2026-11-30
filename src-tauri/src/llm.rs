@@ -86,9 +86,33 @@ fn opencode_session() -> &'static str {
 
 fn needs_opencode_session(base_url: &str) -> bool { base_url.contains("opencode.ai") }
 
-fn openai_url(base: &str) -> String {
+pub(crate) fn openai_url(base: &str) -> String {
     let b = base.trim().trim_end_matches('/');
     if b.ends_with("/chat/completions") { b.to_string() } else { format!("{b}/chat/completions") }
+}
+
+pub(crate) const MIMO_PLAN_ID: &str = "mimo-token-plan";
+
+pub(crate) fn mimo_plan_base(base: &str) -> Result<String> {
+    let url = reqwest::Url::parse(base.trim())
+        .map_err(|_| anyhow!("请填写小米 MiMo Token Plan 的 OpenAI 兼容接口地址"))?;
+    let valid_host = matches!(url.host_str(), Some(
+        "token-plan-cn.xiaomimimo.com" | "token-plan-sgp.xiaomimimo.com" | "token-plan-ams.xiaomimimo.com"
+    ));
+    let path = url.path().trim_end_matches('/');
+    if url.scheme() != "https" || !valid_host || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        || url.fragment().is_some() || !matches!(path, "" | "/v1" | "/v1/chat/completions")
+    {
+        return Err(anyhow!("请填写小米 MiMo Token Plan 的 OpenAI 兼容接口地址"));
+    }
+    Ok(format!("{}/v1", url.origin().ascii_serialization()))
+}
+
+pub(crate) fn mimo_plan_key() -> Result<String> {
+    get_key(MIMO_PLAN_ID)
+        .filter(|key| key.starts_with("tp-") || key.starts_with("ttp-"))
+        .ok_or_else(|| anyhow!("请先在设置里填写小米 MiMo Token Plan 专用 API Key"))
 }
 
 fn anthropic_url(base: &str) -> String {
@@ -116,8 +140,14 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
 /// JSON body instead of a stream, content given as an array of parts, and thinking that arrives separately or
 /// inline as <think>…</think> (never shown; reported if it was all that came).
 pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: u32, json_mode: bool, cancel: &AtomicBool, mut on_delta: impl FnMut(&str)) -> Result<String> {
-    let key = get_key(&p.id);
-    let anthropic = p.protocol == "anthropic";
+    let is_mimo_plan = p.id == MIMO_PLAN_ID;
+    let (base, key) = if is_mimo_plan {
+        (mimo_plan_base(&p.base_url)?, Some(mimo_plan_key()?))
+    } else {
+        (p.base_url.clone(), get_key(&p.id))
+    };
+    let anthropic = p.protocol == "anthropic" && !is_mimo_plan;
+    let client = if is_mimo_plan { net::client_without_redirects()? } else { net::client() };
     if anthropic && key.is_none() { return Err(anyhow!("请先在设置里填写 API Key")); }
     let (mut completion_tokens, mut json) = (false, json_mode);
     let mut tries = 0;
@@ -125,8 +155,7 @@ pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: 
         tries += 1;
         let req = if anthropic {
             let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
-            net::client()
-                .post(anthropic_url(&p.base_url))
+            client.post(anthropic_url(&p.base_url))
                 .header("x-api-key", key.clone().unwrap_or_default())
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({ "model": p.model, "max_tokens": max_tokens, "system": system, "messages": msgs, "stream": true }))
@@ -136,9 +165,11 @@ pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: 
             let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
             body[if completion_tokens { "max_completion_tokens" } else { "max_tokens" }] = json!(max_tokens);
             if json { body["response_format"] = json!({"type": "json_object"}); }
-            let mut r = net::client().post(openai_url(&p.base_url)).json(&body);
+            let mut r = client.post(openai_url(&base)).json(&body);
             if needs_opencode_session(&p.base_url) { r = r.header("x-opencode-session", opencode_session()); }
-            if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) { r = r.bearer_auth(k); }
+            if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) {
+                r = if is_mimo_plan { r.header("api-key", k) } else { r.bearer_auth(k) };
+            }
             r
         };
         let res = req.send().await.map_err(|e| anyhow!("连不上模型服务：{e}"))?;
@@ -281,6 +312,25 @@ mod line_buf_tests {
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+    #[test]
+    fn mimo_plan_routes_only_to_official_openai_clusters() {
+        for host in ["token-plan-cn", "token-plan-sgp", "token-plan-ams"] {
+            let origin = format!("https://{host}.xiaomimimo.com");
+            let base = format!("{origin}/v1");
+            for endpoint in [&origin, &base, &format!("{base}/chat/completions/")] {
+                assert_eq!(mimo_plan_base(endpoint).unwrap(), base);
+            }
+        }
+        for endpoint in [
+            "https://api.xiaomimimo.com/v1",
+            "https://token-plan-cn.xiaomimimo.com/anthropic",
+            "http://token-plan-cn.xiaomimimo.com/v1",
+            "https://token-plan-cn.xiaomimimo.com@api.xiaomimimo.com/v1",
+        ] {
+            assert!(mimo_plan_base(endpoint).is_err(), "{endpoint}");
+        }
+    }
+
     #[test]
     fn think_tags_are_dropped_across_pieces() {
         let mut f = ThinkFilter::default();

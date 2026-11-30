@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ReactNode, type Ref } from "react";
 import { parseClock } from "../lib/format";
 import { t } from "../lib/i18n";
 
@@ -21,7 +21,7 @@ function inline(text: string, onSeek: (t: number) => void, key: string): ReactNo
   });
 }
 
-export function Markdown({ text, onSeek }: { text: string; onSeek: (t: number) => void }) {
+export function Markdown({ text, onSeek, ref }: { text: string; onSeek: (t: number) => void; ref?: Ref<HTMLDivElement> }) {
   const blocks: ReactNode[] = [];
   let list: ReactNode[] = [];
   let ordered = false;
@@ -74,5 +74,5 @@ export function Markdown({ text, onSeek }: { text: string; onSeek: (t: number) =
     else if (line.trim()) blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`)}</p>);
   });
   flush();
-  return <div className="markdown">{blocks}</div>;
+  return <div className="markdown" ref={ref}>{blocks}</div>;
 }

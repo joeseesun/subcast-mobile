@@ -1405,6 +1405,10 @@ const dict: Record<string, string> = {
   "已连接原生 iCloud 容器（SubCast），开启开关即可自动与 Mac 同步。": "Connected to native iCloud container (SubCast). Turn on sync above to stay in sync with Mac automatically.",
   "未检测到 iCloud 云盘，请在系统设置中登录 Apple 账号并开启 iCloud 云盘": "iCloud Drive not detected. Sign in to your Apple Account and enable iCloud Drive in Settings.",
   "iCloud 正在下载同步文件，请稍后再试": "iCloud is still downloading the sync file. Try again in a moment.",
+  "导出 PDF": "Export PDF",
+  "导出 PDF 失败：{error}": "Could not export PDF: {error}",
+  "请填写小米 MiMo Token Plan 的 OpenAI 兼容接口地址": "Enter Xiaomi MiMo Token Plan’s OpenAI-compatible endpoint",
+  "请先在设置里填写小米 MiMo Token Plan 专用 API Key": "Enter a Xiaomi MiMo Token Plan API key in Settings first",
 };
 
 export default dict;

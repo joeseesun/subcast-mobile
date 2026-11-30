@@ -123,6 +123,8 @@ npm install
 
 1. **设置 → 语音识别 / AI 模型**，填一个 API Key。最省事的是 [DeepSeek](https://platform.deepseek.com)：识别和问答共用一个 Key。只看有官方字幕的视频、只用乔木精读的话，可以不填。
 2. 在「发现」里订阅乔木精读的播客，或者搜索、粘贴 YouTube / 播客链接。
+3. iOS「设置 → 朗读」可以选择 2× 或 3×。打开导读或精读后，点击「导出 PDF」，可以存入「文件」或交给其他 App 打开。
+4. MiMo Token Plan 的接口地址和专用 Key 可以在「AI 模型」或「朗读」的 MiMo Token Plan 中配置。按量付费的「小米 MiMo」仍使用单独的 Key。使用套餐额度时须遵守小米的适用场景限制。
 
 ## 改造指南
 
@@ -210,6 +212,8 @@ git clone https://github.com/joeseesun/subcast-mobile.git && cd subcast-mobile &
 3. For distribution, change `applicationId` in `src-tauri/gen/android/app/build.gradle.kts` and sign with your own keystore (never commit it).
 
 **First run:** add an API key under Settings (a [DeepSeek](https://platform.deepseek.com) key covers both transcription and Q&A). Videos with official captions and the deep reads work without one.
+
+On iOS, Read Aloud settings offer 2× and 3× playback. In a guide or deep read, tap Export PDF to open the system share sheet. MiMo Token Plan uses its own endpoint and key, shared between its AI Models and Read Aloud settings. Xiaomi’s usage restrictions apply to the plan.
 
 **Hacking on it:** see the layout and checks above (`npx tsc --noEmit -p .`, `npm run i18n -- --strict`, `cd src-tauri && cargo test --lib`) and the pitfalls in [AGENTS.md](AGENTS.md).
 

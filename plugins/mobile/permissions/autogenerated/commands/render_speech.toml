@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-render-speech"
+description = "Enables the render_speech command without any pre-configured scope."
+commands.allow = ["render_speech"]
+
+[[permission]]
+identifier = "deny-render-speech"
+description = "Denies the render_speech command without any pre-configured scope."
+commands.deny = ["render_speech"]
