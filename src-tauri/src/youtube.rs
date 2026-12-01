@@ -1,5 +1,5 @@
-//! YouTube captions without the viewer's cookies: ask InnerTube's player endpoint as a mobile client
-//! (the same route as youtube-transcript-api and yt-dlp, ported from qiaomu-clipper), then fetch the chosen track.
+//! YouTube captions and streams: full iOS builds share the Safari session and web player proof;
+//! other editions use InnerTube mobile clients.
 use crate::model::Segment;
 use crate::net;
 use crate::transcript;
@@ -28,6 +28,19 @@ const CLIENTS: &[(&str, &str, Option<u32>)] = &[
     ("IOS", "20.10.3", None),
     ("ANDROID_VR", "1.60.19", Some(32)),
 ];
+
+pub async fn lookup<T>(future: impl std::future::Future<Output = Result<T>>, seconds: u64) -> Result<T> {
+    #[cfg(all(target_os = "ios", not(feature = "store")))]
+    {
+        let _ = seconds;
+        future.await
+    }
+    #[cfg(not(all(target_os = "ios", not(feature = "store"))))]
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), future).await
+            .map_err(|_| anyhow!("YouTube 访问超时，请检查网络或代理"))?
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -87,16 +100,37 @@ fn tracks_of(player: &Value, video_id: &str, client_name: &str, agent: &str) -> 
         .filter_map(|t| {
             let url = t["baseUrl"].as_str()?;
             // Token-gated tracks need the web player's proof; skip them.
-            if url.contains("exp=xpe") { return None; }
+            if url.contains("exp=xpe") && client_name != "WEB_SESSION" { return None; }
             Some(Track { video_id: video_id.into(), client_name: client_name.into(), agent: agent.into(), base_url: url.to_string(), language: t["languageCode"].as_str().unwrap_or("und").to_string(), auto: t["kind"].as_str() == Some("asr") })
         })
         .collect()
 }
 
 pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
+    #[cfg(all(target_os = "ios", not(feature = "store")))]
+    {
+        let response = crate::youtube_session::info(video_id).await?;
+        return Ok(details(&response["player"], video_id, "WEB_SESSION", response["agent"].as_str().unwrap_or(net::UA)));
+    }
+    #[cfg(not(all(target_os = "ios", not(feature = "store"))))]
+    {
     let mut list = clients();
     list.sort_by_key(|(name, _, _)| name != "IOS");
     video_info_from(video_id, list).await
+    }
+}
+
+fn details(player: &Value, video_id: &str, client_name: &str, agent: &str) -> VideoInfo {
+    let value = &player["videoDetails"];
+    VideoInfo {
+        title: value["title"].as_str().unwrap_or("").into(),
+        author: value["author"].as_str().unwrap_or("").into(),
+        duration: value["lengthSeconds"].as_str().and_then(|seconds| seconds.parse().ok()),
+        description: value["shortDescription"].as_str().unwrap_or("").into(),
+        tracks: tracks_of(player, video_id, client_name, agent),
+        original_language: original_language(player),
+        channel_id: value["channelId"].as_str().filter(|id| crate::feeds::is_youtube_channel_id(id)).map(String::from),
+    }
 }
 
 async fn video_info_from(video_id: &str, list: Vec<(String, String, Option<u32>)>) -> Result<VideoInfo> {
@@ -114,16 +148,10 @@ async fn video_info_from(video_id: &str, list: Vec<(String, String, Option<u32>)
             Ok(r) => { last_err = anyhow!("YouTube {}", r.status()); continue; }
             Err(e) => { last_err = anyhow!("连不上 YouTube（国内需要设置代理）：{e}"); continue; }
         };
-        let d = &player["videoDetails"];
-        let info = VideoInfo {
-            title: d["title"].as_str().unwrap_or("").to_string(),
-            author: d["author"].as_str().unwrap_or("").to_string(),
-            duration: d["lengthSeconds"].as_str().and_then(|s| s.parse().ok()),
-            description: d["shortDescription"].as_str().unwrap_or("").to_string(),
-            tracks: tracks_of(&player, video_id, &name, &agent),
-            original_language: original_language(&player),
-            channel_id: d["channelId"].as_str().filter(|id| crate::feeds::is_youtube_channel_id(id)).map(String::from),
-        };
+        if let Some(reason) = player["playabilityStatus"]["reason"].as_str() {
+            last_err = anyhow!("YouTube 视频信息不可用：{reason}");
+        }
+        let info = details(&player, video_id, &name, &agent);
         if !info.tracks.is_empty() { return Ok(info); }
         if fallback.is_none() && !info.title.is_empty() { fallback = Some(info); }
     }
@@ -158,6 +186,20 @@ impl StreamUse {
 }
 
 pub async fn streams(video_id: &str, purpose: StreamUse) -> Result<Streams> {
+    #[cfg(all(target_os = "ios", not(feature = "store")))]
+    {
+        let response = crate::youtube_session::resolve(video_id).await?;
+        let streams = Streams {
+            hls: response["player"]["streamingData"]["hlsManifestUrl"].as_str().map(String::from),
+            mp4: response["mp4Url"].as_str().map(String::from),
+            audio: response["audioUrl"].as_str().map(String::from),
+            ua: response["agent"].as_str().unwrap_or(net::UA).into(),
+        };
+        if !purpose.accepts(&streams) { return Err(anyhow!("YouTube 没有提供所需的播放地址")); }
+        return Ok(streams);
+    }
+    #[cfg(not(all(target_os = "ios", not(feature = "store"))))]
+    {
     use futures_util::{stream, StreamExt};
     let mut list = clients();
     list.sort_by_key(|(name, _, _)| name != "IOS");
@@ -174,6 +216,7 @@ pub async fn streams(video_id: &str, purpose: StreamUse) -> Result<Streams> {
         match result { Ok(streams) => return Ok(streams), Err(err) => last_err = err }
     }
     Err(last_err)
+    }
 }
 
 async fn resolve_stream(video_id: &str, purpose: StreamUse, name: String, version: String, sdk: Option<u32>) -> Result<Streams> {
@@ -204,6 +247,19 @@ async fn resolve_stream(video_id: &str, purpose: StreamUse, name: String, versio
     let out = Streams { hls: sd["hlsManifestUrl"].as_str().map(str::to_string), mp4, audio, ua };
     if purpose.accepts(&out) { return Ok(out); }
     Err(anyhow!("YouTube 没有给出可直接播放的地址"))
+}
+
+pub async fn download_audio(video_id: &str, dest: &std::path::Path, cancel: &std::sync::atomic::AtomicBool, progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    #[cfg(all(target_os = "ios", not(feature = "store")))]
+    {
+        let info = crate::youtube_session::info(video_id).await?;
+        if info["sabrAvailable"].as_bool() == Some(true) {
+            return crate::youtube_session::download_audio(video_id, dest, cancel, progress).await;
+        }
+    }
+    let streams = streams(video_id, StreamUse::Audio).await?;
+    let audio = streams.audio.ok_or_else(|| anyhow!("YouTube 没有给出这个视频的音频地址"))?;
+    download_stream(&audio, &streams.ua, dest, cancel, progress).await
 }
 
 /// Downloads a googlevideo stream in 8 MB ranges (a single request is throttled to real-time speed).
@@ -282,6 +338,7 @@ pub fn align(orig: &[Segment], other: &[Segment]) -> Vec<Option<String>> {
 }
 
 pub async fn fetch_track(track: &Track) -> Result<Vec<Segment>> {
+    if track.client_name == "WEB_SESSION" { return read_track(track).await; }
     if let Ok(lines) = read_track(track).await { return Ok(lines); }
     // Listing a language does not guarantee its body is available from that client.
     // Ask for a fresh published track, retaining the language and manual/automatic choice.
@@ -297,6 +354,12 @@ pub async fn fetch_track(track: &Track) -> Result<Vec<Segment>> {
 
 async fn read_track(track: &Track) -> Result<Vec<Segment>> {
     let base = &track.base_url;
+    if track.client_name == "WEB_SESSION" {
+        let body = crate::youtube_session::caption(base).await?;
+        let rows = transcript::parse_youtube(&body);
+        if rows.is_empty() { return Err(anyhow!("YouTube 字幕为空或登录会话已过期，请检查 YouTube 访问")); }
+        return Ok(rows);
+    }
     let without_format = regex::Regex::new(r"&fmt=[^&]*").unwrap().replace_all(base, "");
     for url in [format!("{without_format}&fmt=json3"), base.clone()] {
         let response = net::client().get(url).header("User-Agent", &track.agent)

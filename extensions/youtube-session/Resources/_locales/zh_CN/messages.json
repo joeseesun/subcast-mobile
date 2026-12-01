@@ -1,0 +1,11 @@
+{
+  "extensionDescription": { "message": "将 Safari 中的 YouTube 登录会话连接到本机 SubCast。" },
+  "consent": { "message": "点击“连接 SubCast”后，此扩展将读取 YouTube 登录会话，仅保存在本机钥匙串，供本机 SubCast 使用。" },
+  "instructions": { "message": "请先在 Safari 登录 YouTube，并允许此扩展访问 youtube.com。" },
+  "connect": { "message": "连接 SubCast" },
+  "connecting": { "message": "正在连接…" },
+  "connected": { "message": "已连接 SubCast。会话已保存在本机钥匙串。" },
+  "loginRequired": { "message": "未找到可用的 YouTube 登录会话。请先在 Safari 登录 YouTube，并允许扩展访问 youtube.com。旧版 iOS 可能需要升级到 iOS 18 或以上。" },
+  "permissionRequired": { "message": "无法读取会话。请在 Safari 中允许此扩展访问 youtube.com，然后重试。" },
+  "connectionFailed": { "message": "无法保存会话。请确认已安装 SubCast 并解锁设备，然后重试。" }
+}

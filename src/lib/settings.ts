@@ -63,7 +63,7 @@ export interface Settings {
   ttsEngine: string;
   /** What the listener changed per voice service: voice, model, address. */
   ttsServices: Record<string, { voice?: string; model?: string; baseUrl?: string; resource?: string }>;
-  /** Reading speed for 朗读 (0.8–1.5). */
+  /** Reading speed for 朗读 (0.8–3). */
   ttsRate: number;
   /** Legacy Doubao fields, carried into ttsServices.doubao. */
   ttsVoice: string;
@@ -138,6 +138,7 @@ export const PRESETS: Provider[] = [
   o("qianfan", tk("百度千帆"), "provider", "https://qianfan.baidubce.com/v2", "https://console.bce.baidu.com/iam/#/iam/apikey/list"),
   o("hunyuan", tk("腾讯混元"), "provider", "https://api.hunyuan.cloud.tencent.com/v1", "https://console.cloud.tencent.com/hunyuan/api-key"),
   o("mimo", tk("小米 MiMo"), "provider", "https://api.xiaomimimo.com/v1", "https://platform.xiaomimimo.com/"),
+  o("mimo-coding-plan", tk("小米 MiMo Coding Plan"), "plan", "https://token-plan-cn.xiaomimimo.com/v1", "https://platform.xiaomimimo.com/#/token-plan", ["mimo-v2.6-pro", "mimo-v2.6-flash"]),
   o("xai", "xAI", "provider", "https://api.x.ai/v1", "https://console.x.ai", ["grok-4.5", "grok-4.3"]),
   o("mistral", "Mistral", "provider", "https://api.mistral.ai/v1", "https://console.mistral.ai/api-keys"),
   o("groq", "Groq", "provider", "https://api.groq.com/openai/v1", "https://console.groq.com/keys"),
@@ -159,10 +160,12 @@ export const GROUPS: { id: NonNullable<G>; name: string; note: string }[] = [
 ];
 
 /** The cloud services shown up front (Settings and the episode's pickers); the rest sit behind 「更多」. */
-export const CLOUD_ASR_MAIN = ["doubao", "siliconflow", "groq"];
+export const CLOUD_ASR_MAIN = ["mimo", "mimo-coding-plan", "doubao", "siliconflow", "groq"];
 
 /** Cloud transcription services, ported from Capwise. */
 export const ASR_SERVICES: CloudAsr[] = [
+  { id: "mimo", name: tk("小米 MiMo ASR"), note: tk("使用 MiMo 普通 API 识别音频，与 AI 模型共用 Key"), protocol: "mimo", baseUrl: "https://api.xiaomimimo.com/v1", model: "mimo-v2.5-asr", models: ["mimo-v2.5-asr"], keyUrl: "https://platform.xiaomimimo.com/", needsKey: true, chunkSecs: 30 },
+  { id: "mimo-coding-plan", name: tk("小米 MiMo Coding Plan ASR"), note: tk("与 MiMo Coding Plan 共用套餐 Key 和接口地址"), protocol: "mimo", baseUrl: "https://token-plan-cn.xiaomimimo.com/v1", model: "mimo-v2.5-asr", models: ["mimo-v2.5-asr"], keyUrl: "https://platform.xiaomimimo.com/#/token-plan", needsKey: true, chunkSecs: 30 },
   { id: "doubao", name: tk("豆包语音（极速版）"), note: tk("中文最准，5 分钟一段，速度快"), protocol: "doubao", baseUrl: "https://openspeech.bytedance.com/api/v3", model: "bigmodel", models: ["bigmodel"], keyUrl: "https://console.volcengine.com/speech/new/experience/asr", needsKey: true, chunkSecs: 300 },
   // DeepSeek's ASR takes ≤120 s per request and returns text only; 60 s pieces keep the timing close.
   { id: "deepseek", name: "DeepSeek", note: tk("和问答共用同一个 DeepSeek Key"), protocol: "deepseek", baseUrl: "https://api.deepseek.com", model: "asr", models: ["asr"], keyUrl: "https://platform.deepseek.com/api_keys", needsKey: true, chunkSecs: 60 },
@@ -216,7 +219,7 @@ export const DEFAULTS: Settings = {
   useShowNotes: true,
   subtitleMode: "bilingual",
   playbackRate: 1,
-  asrEngine: "deepseek",
+  asrEngine: "model",
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   ttsEngine: "",
   ttsServices: {},
@@ -242,6 +245,7 @@ export async function loadSettings(): Promise<Settings> {
   for (const p of PRESETS) providers[p.id] = { ...p, ...(raw.providers?.[p.id] ?? {}), keyUrl: p.keyUrl, models: p.models, needsKey: p.needsKey, name: p.name, group: p.group };
   const cloudAsr: Record<string, CloudAsr> = {};
   for (const a of ASR_SERVICES) cloudAsr[a.id] = { ...a, ...(raw.cloudAsr?.[a.id] ?? {}), name: a.name, note: a.note, models: a.models, keyUrl: a.keyUrl, needsKey: a.needsKey, protocol: a.protocol };
+  if (!raw.cloudAsr?.["mimo-coding-plan"]?.baseUrl) cloudAsr["mimo-coding-plan"].baseUrl = providers["mimo-coding-plan"].baseUrl;
   const sync: SyncSettings = { ...DEFAULT_SYNC, ...(raw.sync ?? {}) };
   return migrate({ ...DEFAULTS, ...raw, providers, cloudAsr, sync });
 }
@@ -249,8 +253,8 @@ export async function loadSettings(): Promise<Settings> {
 /** 0.2.6 removed several switches; carry what each one meant into what remains. Idempotent. */
 export function migrate(s: Settings): Settings {
   const out = { ...s };
-  // Phones have no local recogniser: DeepSeek shares the Q&A key, so one key covers both.
-  if (!out.asrEngine || out.asrEngine === "local" || !out.cloudAsr[out.asrEngine]) out.asrEngine = "deepseek";
+  // Phones use cloud recognition, optionally sharing a compatible AI provider's configuration.
+  if (!out.asrEngine || out.asrEngine === "local" || (out.asrEngine !== "model" && !out.cloudAsr[out.asrEngine])) out.asrEngine = "model";
   // "Always use the model" is now just the default; "always Google" stays as translation assigned to Google.
   if (out.translateMode === "llm") out.translateMode = "auto";
   // Translation is always on; someone who turned it off wanted the original only.

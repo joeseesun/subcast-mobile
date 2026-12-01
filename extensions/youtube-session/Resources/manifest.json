@@ -1,0 +1,17 @@
+{
+  "manifest_version": 2,
+  "name": "SubCast YouTube",
+  "description": "__MSG_extensionDescription__",
+  "version": "1.0.0",
+  "default_locale": "zh_CN",
+  "permissions": [
+    "cookies",
+    "nativeMessaging",
+    "https://*.youtube.com/*"
+  ],
+  "browser_action": {
+    "default_title": "SubCast YouTube",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}

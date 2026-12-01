@@ -2,13 +2,17 @@
 use crate::{asr, model::Episode};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex as AsyncMutex;
 
 const CACHE_PREFIX: &str = "cache-";
 const CACHE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+type DownloadLocks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
+static DOWNLOADS: LazyLock<Mutex<DownloadLocks>> = LazyLock::new(Mutex::default);
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +94,25 @@ pub fn clear(data: &Path) -> Result<()> {
 /// Saves the episode's audio. Podcasts download their audio file (progress 0–1); YouTube videos save their audio
 /// audio track straight from InnerTube (youtube.rs).
 pub async fn download(data: &Path, ep: &Episode, cancel: Arc<AtomicBool>, mut progress: impl FnMut(Option<f64>)) -> Result<Saved> {
+    let lock = {
+        let mut downloads = DOWNLOADS.lock().unwrap();
+        downloads.retain(|_, lock| lock.strong_count() > 0);
+        let entry = downloads.entry(data.join(&ep.id)).or_default();
+        if let Some(lock) = entry.upgrade() {
+            lock
+        } else {
+            let lock = Arc::new(AsyncMutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        }
+    };
+    let _guard = lock.lock().await;
+    if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已取消")); }
+    if let Some(saved) = find(data, &ep.id).filter(|saved| saved.bytes > 0) {
+        renew_cache(data, &ep.id);
+        progress(Some(1.0));
+        return Ok(saved);
+    }
     let d = dir(data);
     tokio::fs::create_dir_all(&d).await?;
     let dest = if let Some(url) = &ep.audio_url {
@@ -101,11 +124,9 @@ pub async fn download(data: &Path, ep: &Episode, cancel: Arc<AtomicBool>, mut pr
         }
         dest
     } else if let Some(vid) = ep.video_id.as_ref().filter(|_| !cfg!(feature = "store")) {
-        let s = crate::youtube::streams(vid, crate::youtube::StreamUse::Audio).await?;
-        let url = s.audio.ok_or_else(|| anyhow!("YouTube 没有给出这个视频的音频地址"))?;
         let dest = d.join(format!("{CACHE_PREFIX}{}.m4a", ep.id));
         let part = d.join(format!(".tmp-{}.m4a", ep.id));
-        let r = crate::youtube::download_stream(&url, &s.ua, &part, &cancel, |got, total| progress(total.map(|t| got as f64 / t.max(1) as f64))).await;
+        let r = crate::youtube::download_audio(vid, &part, &cancel, |got, total| progress(total.map(|t| got as f64 / t.max(1) as f64))).await;
         if let Err(err) = r { let _ = tokio::fs::remove_file(&part).await; return Err(err); }
         tokio::fs::rename(&part, &dest).await?;
         dest
@@ -119,6 +140,32 @@ pub async fn download(data: &Path, ep: &Episode, cancel: Arc<AtomicBool>, mut pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn reuses_downloaded_podcast_audio() {
+        let database = std::env::var("SUBCAST_DB").unwrap();
+        let episode_id = std::env::var("SUBCAST_PODCAST_EPISODE").unwrap();
+        let data = PathBuf::from(std::env::var("SUBCAST_TEST_DATA").unwrap());
+        let connection = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let episode = crate::db::get_episode(&connection, &episode_id).unwrap().unwrap();
+        assert!(episode.audio_url.is_some());
+        assert!(find(&data, &episode_id).is_none());
+        let (first, second) = tokio::join!(
+            download(&data, &episode, Arc::default(), |_| {}),
+            download(&data, &episode, Arc::default(), |progress| assert_eq!(progress, Some(1.0))),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.path, second.path);
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.saved_at, second.saved_at);
+        assert_eq!(list(&data).len(), 1);
+        let samples = asr::decode_16k_mono(Path::new(&first.path)).unwrap();
+        assert!(samples.len() > 16_000);
+        println!("{} bytes cached, {:.1} seconds decoded", first.bytes, samples.len() as f64 / 16_000.0);
+    }
+
     #[test]
     fn extensions() {
         assert_eq!(audio_ext("https://a.com/x/ep.MP3?t=1"), "mp3");

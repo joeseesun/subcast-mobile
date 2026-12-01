@@ -101,7 +101,7 @@ async function playFrom(i: number) {
     }
     if (i + 1 < sentences.length) synth(sentences[i + 1]).catch(() => {});
     const el = new Audio(spoken.url);
-    el.playbackRate = spoken.playbackRate;
+    el.playbackRate = (useStore.getState().settings.ttsRate || 1) / spoken.synthesisRate;
     audio = el;
     let marks: Mark[] = [];
     el.onloadedmetadata = () => { marks = estimateMarks(text, el.duration); };
@@ -169,5 +169,9 @@ stopHooks.add(() => { if (useReadAlong.getState().owner) stopReading(); });
 
 // The episode starting to play pauses the reading.
 useStore.subscribe((s, prev) => {
+  if (s.settings.ttsRate !== prev.settings.ttsRate) {
+    if (audio) audio.playbackRate *= (s.settings.ttsRate || 1) / (prev.settings.ttsRate || 1);
+    if (system && useReadAlong.getState().state === "playing") void playFrom(useReadAlong.getState().index);
+  }
   if (s.playing && !prev.playing && useReadAlong.getState().state === "playing") toggleReading();
 });

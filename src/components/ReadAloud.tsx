@@ -11,6 +11,8 @@ import { keyAccount, SERVICES, serviceOf, systemVoices, type TtsService } from "
 import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
 import { KeyField, SettingGroup, SettingSelect, SettingsSwitch, SettingText } from "./SettingRows";
+import { PLAYBACK_RATES } from "../lib/playbackRates";
+import { SpeechRate } from "./SpeechRate";
 
 export function ReadAloud({ text, title }: { text: () => string; title?: string }) {
   const speaking = useStore((s) => s.speaking);
@@ -21,12 +23,12 @@ export function ReadAloud({ text, title }: { text: () => string; title?: string 
       {speaking
         ? <button className="ra-start on" onClick={stopSpeaking}><Square size={13} fill="currentColor" aria-hidden /> {t("停止朗读")}</button>
         : <button className="ra-start" title={title ?? t("朗读")} onClick={read}><Volume2 size={16} aria-hidden /> {t("朗读")}</button>}
+      <SpeechRate />
       <button className="ra-icon" aria-label={t("朗读设置")} onClick={() => setOpen(true)}><Settings2 size={18} /></button>
       {open && createPortal(<Modal title={t("朗读设置")} className="settings-modal" done onClose={() => setOpen(false)}><ReadAloudSettings /></Modal>, document.body)}
     </div>
   );
 }
-
 export function ReadAloudSettings() {
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
   const speaking = useStore((s) => s.speaking);
@@ -75,7 +77,7 @@ export function ReadAloudSettings() {
           <SettingText label={t("接口地址")} value={svc.baseUrl} onCommit={(baseUrl) => patch({ baseUrl })} placeholder="https://…/v1" />
           <SettingText label={t("模型")} value={svc.model} onCommit={(model) => patch({ model })} placeholder="tts-1" />
         </>}
-        <SettingSelect label={t("语速")} value={settings.ttsRate || 1} options={RATES.map((r) => [r, r === 1 ? t("正常") : `${r}×`] as const)}
+        <SettingSelect label={t("语速")} value={settings.ttsRate || 1} options={PLAYBACK_RATES.map((r) => [r, r === 1 ? t("正常") : `${r}×`] as const)}
           onChange={(ttsRate) => void saveSettings({ ttsRate })} />
         <button className="ios-setting-action" onClick={preview}>{speaking ? t("停止试听") : t("试听")}{speaking ? <Square size={14} fill="currentColor" /> : <Volume2 size={16} />}</button>
       </SettingGroup>
@@ -88,5 +90,3 @@ export function ReadAloudSettings() {
     </div>
   );
 }
-
-const RATES = [0.8, 1, 1.15, 1.25, 1.5];

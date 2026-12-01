@@ -44,6 +44,7 @@
 .ios-setting-row .select-hint { flex: none; margin-inline-start: -8px; color: var(--muted); pointer-events: none; }
 .settings-modal .ios-setting-action > svg:last-child { color: var(--muted); }
 .settings-modal #settings-proxy:disabled { opacity: .6; }
+.ra-rate { min-width: 54px; min-height: 44px; border: 0; border-radius: 8px; padding: 0 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; flex-shrink: 0; }
 
 /* ---- UI & Interaction Polish Pack ---- */
 

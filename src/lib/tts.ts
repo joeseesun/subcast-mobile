@@ -47,7 +47,7 @@ export async function speak(text: string, onError?: (m: string) => void) {
       if (spoken.kind === "system") { next = fetchPart(i + 1); await speakSystem(parts[i]); if (id !== session) return; continue; }
       next = fetchPart(i + 1);
       const el = new Audio(spoken.url);
-      el.playbackRate = spoken.playbackRate;
+      el.playbackRate = (useStore.getState().settings.ttsRate || 1) / spoken.synthesisRate;
       audio = el;
       await new Promise<void>((resolve, reject) => { el.onended = () => resolve(); el.onerror = () => reject(new Error(t("音频播放失败"))); void el.play().catch(reject); });
       if (id !== session) return;
@@ -58,3 +58,9 @@ export async function speak(text: string, onError?: (m: string) => void) {
     if (id === session) useStore.getState().set({ speaking: false });
   }
 }
+
+useStore.subscribe((state, previous) => {
+  if (audio && state.settings.ttsRate !== previous.settings.ttsRate) {
+    audio.playbackRate *= (state.settings.ttsRate || 1) / (previous.settings.ttsRate || 1);
+  }
+});

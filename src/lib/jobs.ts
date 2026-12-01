@@ -5,6 +5,8 @@ import { api, rawErrorText, type AsrEvent, type Episode, type Provider, type Seg
 import { batches, batchShape, makeEpisodeContext, translateBatch, type Batch, type EpisodeContext } from "./ai";
 import { isChinese } from "./format";
 import { providerFor, useStore } from "../store";
+import { resolveAsr } from "./transcription";
+import { tk } from "./i18n";
 
 // Messages and errors are kept as the backend wrote them (so they can be matched) and translated with tr() where shown.
 export interface AsrJob { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[] }
@@ -34,19 +36,28 @@ export function startJobListeners() {
   });
 }
 
-/** Cached transcript, else the shared library (which may already carry someone else's Chinese translation),
- *  else the publisher's official subtitles: so bilingual shared transcripts load immediately without re-translating. */
-export async function loadTranscript(ep: Episode) {
+const transcriptRequests = new Map<string, Promise<void>>();
+
+export function loadTranscript(ep: Episode): Promise<void> {
+  const pending = transcriptRequests.get(ep.id);
+  if (pending) return pending;
+  const request = loadTranscriptNow(ep).finally(() => transcriptRequests.delete(ep.id));
+  transcriptRequests.set(ep.id, request);
+  return request;
+}
+
+/** Cached transcripts load immediately; YouTube checks published captions before the shared library. */
+async function loadTranscriptNow(ep: Episode) {
   const s = useJobs.getState();
-  if (s.transcripts[ep.id] || s.officialChecked[ep.id] === "searching") return;
+  if (s.transcripts[ep.id]?.segments.length) return;
   patch("officialChecked", ep.id, "searching");
   const cached = await api.loadTranscript(ep.id).catch(() => null);
   // Before 0.2.1 a Chinese video that also had English subtitles opened in English: fetch those again.
   const stale = cached?.source.startsWith("youtube") && /[\u4e00-\u9fff].*[\u4e00-\u9fff]/.test(ep.title) && !/[\u3040-\u30ff]/.test(ep.title) && !cached.language.toLowerCase().startsWith("zh");
-  if (cached && (!stale || (await api.getBlob(ep.id, "track-picked")))) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); return; }
+  if (cached?.segments.length && (!stale || (await api.getBlob(ep.id, "track-picked")))) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); return; }
   const fromShared = async () => {
     const sh = await api.sharedTranscript(ep.id).catch(() => null);
-    if (sh) {
+    if (sh?.segments.length) {
       sharedTranslationChecked.add(ep.id);
       patch("transcripts", ep.id, sh);
       patch("officialChecked", ep.id, "found");
@@ -54,29 +65,33 @@ export async function loadTranscript(ep: Episode) {
     }
     return false;
   };
-  if (await fromShared()) return;
+  if (!ep.videoId && await fromShared()) return;
   if (!ep.videoId && !ep.transcriptUrl && ep.transcriptType !== "qiaomu") { patch("officialChecked", ep.id, "none"); return; }
   try {
     const t = await api.fetchOfficialTranscript(ep.id);
-    if (t) {
+    if (t?.segments.length) {
       patch("transcripts", ep.id, t); patch("officialChecked", ep.id, "found");
       // Still not Chinese (a Chinese title over an English video): settled, don't check again on every open.
       if (stale && !t.language.toLowerCase().startsWith("zh")) void api.setBlob(ep.id, "track-picked", "auto");
-    } else if (cached) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); }
-    else patch("officialChecked", ep.id, "none");
+    } else if (cached?.segments.length) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); }
+    else if (!ep.videoId || !(await fromShared())) patch("officialChecked", ep.id, "none");
   } catch (e) {
-    if (cached) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); return; }
+    if (cached?.segments.length) { patch("transcripts", ep.id, cached); patch("officialChecked", ep.id, "found"); return; }
+    if (ep.videoId && await fromShared()) return;
     patch("officialError", ep.id, rawErrorText(e));
     patch("officialChecked", ep.id, "error");
   }
 }
 
 export async function generateTranscript(ep: Episode, model: string, language: string) {
+  const existing = useJobs.getState().asr[ep.id];
+  if (existing?.stage === "download" || existing?.stage === "transcribe") return;
   patch("asr", ep.id, { stage: "download", progress: 0, live: [] });
   try {
     const { settings } = useStore.getState();
-    const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
-    const t = await api.transcribe(ep.id, model, language, cloud);
+    const { service, ready } = await resolveAsr(settings);
+    if (!service || !ready) throw new Error(tk("请先配置支持音频的识别服务和 Key"));
+    const t = await api.transcribe(ep.id, model, language, service);
     patch("transcripts", ep.id, t);
     patch("translations", ep.id, { items: [], running: false, failed: 0 });
     void useStore.getState().reloadShows();

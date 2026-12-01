@@ -10,6 +10,7 @@ Share sheet and now-playing controls
 - `allow-insets`
 - `allow-selection-feedback`
 - `allow-podcast-audio`
+- `allow-youtube-session`
 - `allow-update-glass-dock`
 - `allow-present-settings-index`
 - `allow-pick-text-file`
@@ -334,6 +335,32 @@ Enables the update_glass_dock command without any pre-configured scope.
 <td>
 
 Denies the update_glass_dock command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-youtube-session`
+
+</td>
+<td>
+
+Enables the youtube_session command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-youtube-session`
+
+</td>
+<td>
+
+Denies the youtube_session command without any pre-configured scope.
 
 </td>
 </tr>

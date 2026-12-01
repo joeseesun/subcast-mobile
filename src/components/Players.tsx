@@ -19,6 +19,7 @@ import { useJobs } from "../lib/jobs";
 import { buildCues, type Cue } from "./EpisodeView";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { STORE } from "../lib/edition";
+import { PLAYBACK_RATES as RATES } from "../lib/playbackRates";
 
 const SAVE_EVERY = 10;
 /** Starts an episode as soon as its player exists: right away when it does, or when it appears (a YouTube
@@ -429,7 +430,7 @@ function hideYouTubeCaptions(player: any) {
   try { player.unloadModule?.("captions"); player.unloadModule?.("cc"); } catch { /* not loaded */ }
 }
 
-export const RATES = [0.8, 1, 1.15, 1.25, 1.5, 1.75, 2];
+export { RATES };
 
 /** On iOS, direct video uses AVPlayer with the system full-screen controls.
  * Android tries the embed first. Each failed source advances at most once. */

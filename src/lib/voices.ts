@@ -4,6 +4,7 @@ import { api } from "./api";
 import { t, tk } from "./i18n";
 import { VOICES, type Settings } from "./settings";
 import { useStore } from "../store";
+import { synthesisRate } from "./playbackRates";
 
 export type TtsProtocol = "edge" | "system" | "doubao" | "mimo" | "openai" | "qwen" | "minimax" | "elevenlabs" | "deepseek";
 export interface TtsVoice { id: string; name: string }
@@ -185,20 +186,30 @@ export const TTS_SERVICES: TtsService[] = [
 ];
 
 /** Free services first, then the cloud ones roughly by how good they are for Chinese. */
-const ORDER = ["system", "edge", "doubao", "deepseek", "mimo", "qwen", "minimax", "openai", "siliconflow", "elevenlabs", "custom"];
-export const SERVICES = [...TTS_SERVICES].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
+const MIMO_PLAN: TtsService = {
+  ...TTS_SERVICES.find((service) => service.id === "mimo")!,
+  id: "mimo-coding-plan",
+  name: tk("小米 MiMo Coding Plan"),
+  note: tk("与 MiMo Coding Plan 共用套餐 Key 和接口地址"),
+  sharedKeyHint: tk("与 MiMo Coding Plan 共用套餐 Key 和接口地址"),
+  baseUrl: "https://token-plan-cn.xiaomimimo.com/v1",
+  keyUrl: "https://platform.xiaomimimo.com/#/token-plan",
+};
+const ORDER = ["system", "edge", "doubao", "deepseek", "mimo", "mimo-coding-plan", "qwen", "minimax", "openai", "siliconflow", "elevenlabs", "custom"];
+export const SERVICES = [...TTS_SERVICES, MIMO_PLAN].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
 
 /** The service with what the listener changed on it (voice, model, address). */
 export function serviceOf(s: Settings, id = s.ttsEngine): TtsService {
   const base = SERVICES.find((x) => x.id === id) ?? SERVICES.find((x) => x.id === "edge")!;
   const own = s.ttsServices?.[base.id] ?? {};
   const legacy = base.id === "doubao" && !own.voice ? { voice: s.ttsVoice, resource: s.ttsResource } : {};
-  return { ...base, ...legacy, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v)) };
+  const plan = base.id === "mimo-coding-plan" ? { baseUrl: s.providers[base.id].baseUrl } : {};
+  return { ...base, ...legacy, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v)), ...plan };
 }
 
 /** Where a voice service's key lives. Services that are also AI models share that one key both ways: a key typed
  *  here is the one 问答 uses, and one entered under AI 模型 reads aloud too (speech.rs looks there as well). */
-const SHARED_KEY: Record<string, string> = { deepseek: "deepseek", openai: "openai", siliconflow: "siliconflow", mimo: "mimo", qwen: "qwen-cn", minimax: "minimax-cn" };
+const SHARED_KEY: Record<string, string> = { deepseek: "deepseek", openai: "openai", siliconflow: "siliconflow", mimo: "mimo", "mimo-coding-plan": "mimo-coding-plan", qwen: "qwen-cn", minimax: "minimax-cn" };
 export const keyAccount = (id: string) => SHARED_KEY[id] ?? `tts.${id}`;
 
 /** First launch with this version: someone who already set up Doubao speech keeps it; else a DeepSeek key already
@@ -212,10 +223,7 @@ export async function chooseDefaultEngine() {
   await useStore.getState().saveSettings({ ttsEngine: doubao ? "doubao" : deepseek ? "deepseek" : "edge" });
 }
 
-/** DeepSeek has no speed setting: it speaks at 1× and playback is sped up instead. */
-const NO_NATIVE_SPEED = new Set(["deepseek"]);
-
-export type Spoken = { kind: "audio"; url: string; playbackRate: number } | { kind: "system" };
+export type Spoken = { kind: "audio"; url: string; synthesisRate: number } | { kind: "system" };
 
 /** Makes `text` into audio with the chosen service (or says to use the phone's voice). */
 export async function synthesize(text: string, opts?: { engine?: string; voice?: string }): Promise<Spoken> {
@@ -223,12 +231,12 @@ export async function synthesize(text: string, opts?: { engine?: string; voice?:
   const svc = serviceOf(s, opts?.engine);
   if (svc.protocol === "system") return { kind: "system" };
   const wanted = s.ttsRate || 1;
-  const rate = NO_NATIVE_SPEED.has(svc.protocol) ? 1 : wanted;
+  const rate = synthesisRate(svc.protocol, wanted);
   const out = await api.ttsSynthesize({
     engine: svc.id, protocol: svc.protocol, baseUrl: svc.baseUrl || undefined, model: svc.model || undefined,
     voice: opts?.voice ?? svc.voice, resource: svc.resource || undefined, text, rate, needsKey: svc.needsKey,
   });
-  return { kind: "audio", url: `data:${out.mime};base64,${out.data}`, playbackRate: wanted / rate };
+  return { kind: "audio", url: `data:${out.mime};base64,${out.data}`, synthesisRate: rate };
 }
 
 /** The phone's voices for Chinese and English, best first (enhanced/premium before compact). */
@@ -251,7 +259,7 @@ export function speakSystem(text: string, onBoundary?: (char: number) => void): 
     u.voice = voices.find((v) => v.voiceURI === chosen && v.lang.startsWith(cjk ? "zh" : "en"))
       ?? voices.find((v) => v.lang.startsWith(cjk ? "zh" : "en")) ?? null;
     u.lang = u.voice?.lang ?? (cjk ? "zh-CN" : "en-US");
-    u.rate = Math.max(0.5, Math.min(2, s.ttsRate || 1));
+    u.rate = Math.max(0.5, Math.min(3, s.ttsRate || 1));
     if (onBoundary) u.onboundary = (e) => onBoundary(e.charIndex);
     u.onend = () => { alive.delete(u); resolve(); };
     u.onerror = (e) => { alive.delete(u); if (e.error === "interrupted" || e.error === "canceled") resolve(); else reject(new Error(t("系统语音播放失败"))); };

@@ -6,6 +6,9 @@ import { listen } from "@tauri-apps/api/event";
 import { api, errorText, type Episode, type Saved } from "./api";
 import { t } from "./i18n";
 import { useStore } from "../store";
+import { generateTranscript, loadTranscript, useJobs } from "./jobs";
+import { resolveAsr } from "./transcription";
+import { STORE } from "./edition";
 
 interface OfflineState {
   saved: Record<string, Saved>;
@@ -19,6 +22,9 @@ let started = false;
 export async function startOffline() {
   if (started) return;
   started = true;
+  await listen<Saved>("offline-saved", ({ payload }) => {
+    useOffline.setState((state) => ({ saved: { ...state.saved, [payload.episodeId]: payload } }));
+  });
   await refreshSaved();
   void listen<{ episodeId: string; progress: number | null }>("offline", (ev) => {
     const { episodeId, progress } = ev.payload;
@@ -39,6 +45,13 @@ export async function downloadEpisode(ep: Episode) {
   try {
     const saved = await api.downloadEpisode(ep.id);
     useOffline.setState((s) => ({ saved: { ...s.saved, [ep.id]: saved }, active: drop(s.active, ep.id) }));
+    if (ep.videoId && !STORE) {
+      await loadTranscript(ep);
+      if (!useJobs.getState().transcripts[ep.id]?.segments.length) {
+        const settings = useStore.getState().settings;
+        if ((await resolveAsr(settings)).ready) void generateTranscript(ep, settings.asrModel, settings.asrLanguage);
+      }
+    }
     useStore.getState().notify(t("已缓存，可离线收听"), "cache");
   } catch (e) {
     useOffline.setState((s) => ({ active: drop(s.active, ep.id) }));

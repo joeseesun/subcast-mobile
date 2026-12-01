@@ -15,7 +15,8 @@ import { selectionFeedback } from "../lib/feedback";
 import type { EpisodeContext } from "../lib/ai";
 import { CassetteArt, FlatLineArt, TrayArt, WaveToTextArt } from "./Illustrations";
 import { bytes } from "../lib/offline";
-import { api, errorText, rawErrorText, type Episode, type ModelInfo, type Segment } from "../lib/api";
+import { api, errorText, rawErrorText, type CloudAsr, type Episode, type ModelInfo, type Segment } from "../lib/api";
+import { resolveAsr } from "../lib/transcription";
 import { clock } from "../lib/format";
 import { generateTranscript, loadTranscript, llmReady, loadTranslation, needsTranslation, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs } from "../lib/jobs";
 import { providerFor, useStore } from "../store";
@@ -426,15 +427,18 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const { downloading, start, cancel } = useModelDownload(refresh);
   const [options, setOptions] = useState(false);
   const model = models.find((m) => m.id === settings.asrModel) ?? models[0];
-  const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
+  const [cloud, setCloud] = useState<CloudAsr | undefined>();
   const [cloudKey, setCloudKey] = useState<boolean | null>(null);
   const settingsOpen = useStore((s) => s.settingsOpen);
   useEffect(() => {
     setCloudKey(null);
-    // DeepSeek recognition shares the Q&A key.
-    if (cloud?.needsKey && !settingsOpen) void Promise.all([api.hasApiKey(`asr.${cloud.id}`), cloud.protocol === "deepseek" ? api.hasApiKey("deepseek") : Promise.resolve(false)]).then(([a, b]) => setCloudKey(a || b));
-  }, [cloud?.id, settingsOpen]);
-  const missingKey = !!cloud?.needsKey && cloudKey === false;
+    let active = true;
+    if (!settingsOpen) void resolveAsr(settings).then(({ service, ready }) => {
+      if (active) { setCloud(service); setCloudKey(ready); }
+    });
+    return () => { active = false; };
+  }, [settings.asrEngine, settings.cloudAsr, settings.chatProvider, settings.providers, settingsOpen]);
+  const missingKey = cloudKey === false;
   const pickEngine = (value: string) => {
     if (value === "more") { useStore.getState().openSettings("asr"); return; }
     const [kind, id] = value.split(":");
@@ -446,17 +450,20 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
     if (!cloud && !model.installed && !(await start(model.id, settings.mirrorFirst))) return;
     void generateTranscript(ep, model.id, settings.asrLanguage);
   };
-  const retry = () => useJobs.setState((s) => { const a = { ...s.asr }; delete a[ep.id]; return { asr: a }; });
-  // Once a way of transcribing is ready (local model downloaded, or a cloud service the listener chose with its
-  // key), pressing play on an episode that has no subtitles anywhere (cache, publisher, shared library: all
-  // checked by now) starts transcribing by itself. The first time still takes a click (it downloads ~1 GB).
+  const retry = () => {
+    autoStarted.delete(ep.id);
+    useJobs.setState((s) => { const a = { ...s.asr }; delete a[ep.id]; return { asr: a }; });
+  };
   const playing = useStore((s) => s.playing && s.current?.id === ep.id);
   // The store edition never fetches a YouTube video's audio to transcribe it (App Review 5.2.3).
   const noTranscribe = STORE && youtubeOnly(ep);
-  const ready = !noTranscribe && !!model && (cloud ? cloudKey === true || !cloud.needsKey : model.installed);
+  const ready = !noTranscribe && !!model && !!cloud && cloudKey === true;
   useEffect(() => {
-    if (playing && ready && official === "none" && !asr && !autoStarted.has(ep.id)) { autoStarted.add(ep.id); void generateTranscript(ep, model!.id, settings.asrLanguage); }
-  }, [playing, ready, official, !!asr, ep.id]);
+    if ((playing || ep.videoId) && ready && (official === "none" || official === "error") && !asr && !autoStarted.has(ep.id)) {
+      autoStarted.add(ep.id);
+      void generateTranscript(ep, model!.id, settings.asrLanguage);
+    }
+  }, [playing, ready, official, !!asr, ep.id, cloud?.id]);
   /** Stops the running transcription and waits until it has stopped. */
   const stopRunning = async () => {
     await api.cancelJob(ep.id);

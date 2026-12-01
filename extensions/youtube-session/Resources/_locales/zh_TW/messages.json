@@ -1,0 +1,11 @@
+{
+  "extensionDescription": { "message": "將 Safari 中的 YouTube 登入階段連接至本機 SubCast。" },
+  "consent": { "message": "點選「連接 SubCast」後，此擴充功能將讀取 YouTube 登入階段，僅儲存在本機鑰匙圈，供本機 SubCast 使用。" },
+  "instructions": { "message": "請先在 Safari 登入 YouTube，並允許此擴充功能存取 youtube.com。" },
+  "connect": { "message": "連接 SubCast" },
+  "connecting": { "message": "正在連接…" },
+  "connected": { "message": "已連接 SubCast。登入階段已儲存在本機鑰匙圈。" },
+  "loginRequired": { "message": "找不到可用的 YouTube 登入階段。請先在 Safari 登入 YouTube，並允許存取 youtube.com。舊版 iOS 可能需要升級至 iOS 18 或以上。" },
+  "permissionRequired": { "message": "無法讀取登入階段。請在 Safari 允許此擴充功能存取 youtube.com，然後再試一次。" },
+  "connectionFailed": { "message": "無法儲存登入階段。請確認已安裝 SubCast 並解鎖裝置，然後再試一次。" }
+}

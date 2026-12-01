@@ -26,6 +26,8 @@ import type { Settings } from "../lib/settings";
 
 import { ReadAloudSettings } from "./ReadAloud";
 import { SyncSettings } from "./SyncSettings";
+import { modelAsr } from "../lib/transcription";
+import { YouTubeAccess } from "./YouTubeAccess";
 
 /** One default model for translation and the guide; Q&A starts with it and can switch in the chat box. */
 function DefaultButton({ id, isDefault }: { id: string; isDefault: boolean }) {
@@ -37,6 +39,7 @@ function DefaultButton({ id, isDefault }: { id: string; isDefault: boolean }) {
 }
 
 function ProviderEditor({ p, onChange }: { p: Provider; onChange: (p: Provider) => void }) {
+  const plan = p.group === "plan";
   const settings = useStore((s) => s.settings);
   const [key, setKey] = useState("");
   const [hasKey, setHasKey] = useState(false);
@@ -67,12 +70,17 @@ function ProviderEditor({ p, onChange }: { p: Provider; onChange: (p: Provider) 
       {p.needsKey && (
         <div className="setup-block">
           <div className="setup-head">
-            <p className="setup-title">API Key</p>
+            <p className="setup-title">{plan ? "Coding Plan Key" : "API Key"}</p>
             {p.keyUrl && <button className="link-btn" onClick={() => openUrl(p.keyUrl!)}>{t("去官网申请")} <ExternalLink size={11} /></button>}
           </div>
           <KeyRow key={p.id} has={hasKey} value={key} onValue={setKey} onSave={saveKey} onDelete={async () => { await api.setApiKey(p.id, ""); setHasKey(false); }} />
         </div>
       )}
+      {plan && <SettingGroup footer={t("从 MiMo 套餐页面复制接口地址，套餐 Key 与直连 API Key 分别保存。")}>
+        <SettingText label="Base URL" type="url" value={p.baseUrl} onCommit={(baseUrl) => onChange({ ...p, baseUrl })} placeholder="https://token-plan-cn.xiaomimimo.com/v1" />
+        <SettingText label={t("模型")} value={p.model} placeholder={t("模型名")} onCommit={(model) => onChange({ ...p, model })} />
+        {models.length > 1 && <SettingSelect label={t("可选模型")} value={p.model} options={models.map((model) => [model, model] as const)} onChange={(model) => onChange({ ...p, model })} />}
+      </SettingGroup>}
       <div className="setup-block">
         <DefaultButton id={p.id} isDefault={forTranslate} />
       </div>
@@ -86,9 +94,11 @@ function ProviderEditor({ p, onChange }: { p: Provider; onChange: (p: Provider) 
         <SettingGroup>
           <SettingSelect label={t("接口类型")} value={p.protocol} options={[["openai", t("OpenAI 兼容")], ["anthropic", "Anthropic"]]}
             onChange={(protocol) => onChange({ ...p, protocol })} />
-          <SettingText label={t("接口地址")} type="url" value={p.baseUrl} onCommit={(baseUrl) => onChange({ ...p, baseUrl })} placeholder="https://…/v1" />
-          <SettingText label={t("模型")} value={p.model} placeholder={t("模型名")} onCommit={(model) => onChange({ ...p, model })} />
-          {models.length > 1 && <SettingSelect label={t("可选模型")} value={p.model} options={models.map((model) => [model, model] as const)} onChange={(model) => onChange({ ...p, model })} />}
+          {!plan && <>
+            <SettingText label={t("接口地址")} type="url" value={p.baseUrl} onCommit={(baseUrl) => onChange({ ...p, baseUrl })} placeholder="https://…/v1" />
+            <SettingText label={t("模型")} value={p.model} placeholder={t("模型名")} onCommit={(model) => onChange({ ...p, model })} />
+            {models.length > 1 && <SettingSelect label={t("可选模型")} value={p.model} options={models.map((model) => [model, model] as const)} onChange={(model) => onChange({ ...p, model })} />}
+          </>}
           <button className="ios-setting-action" onClick={fetchModels} disabled={fetching}>{fetching ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />} {t("获取模型列表")}</button>
         </SettingGroup>
       )}
@@ -197,11 +207,17 @@ function PlaybackSettings() {
 function TranscriptionSettings() {
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
   const engine = settings.cloudAsr[settings.asrEngine];
+  const modelEngine = modelAsr(settings);
   return <>
     <SettingGroup footer={t("查不到现成字幕时，可以用云端服务生成。")}>
-      <SettingSelect label={t("识别服务")} value={settings.asrEngine} options={ASR_SERVICES.map((a) => [a.id, t(a.name)] as const)}
+      <SettingSelect label={t("识别服务")} value={settings.asrEngine} options={[["model", t("跟随 AI 模型")], ...ASR_SERVICES.map((a) => [a.id, t(a.name)] as const)]}
         onChange={(asrEngine) => void saveSettings({ asrEngine })} />
     </SettingGroup>
+    {settings.asrEngine === "model" && <SettingGroup footer={modelEngine
+      ? t("使用 AI 模型的 Key 和接口地址，由对应的语音识别模型转写音频。")
+      : t("当前 AI 模型没有可用的音频识别接口，请选择识别服务。")}>
+      <p className="ios-setting-field">{modelEngine ? t(modelEngine.name) : t("请选择识别服务")}</p>
+    </SettingGroup>}
     {engine && <CloudAsrEditor key={engine.id} a={engine} onChange={(value) => void saveSettings({ cloudAsr: { ...settings.cloudAsr, [value.id]: value } })} />}
   </>;
 }
@@ -240,6 +256,7 @@ function GeneralSettings() {
       }}>{t("导出 OPML")}<Share size={17} aria-hidden /></button>
     </SettingGroup>
     <SyncSettings />
+    {!STORE && /iPad|iPhone|iPod/.test(navigator.userAgent) && <YouTubeAccess />}
     <SettingGroup title={t("网络")}>
       <form className="ios-setting-field" onSubmit={(e) => { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur(); void saveProxy(); }}>
         <label htmlFor="settings-proxy">{t("代理")}</label>
@@ -265,7 +282,7 @@ function CloudAsrEditor({ a, onChange }: { a: CloudAsr; onChange: (a: CloudAsr) 
       {a.models.length > 1 && <SettingSelect label={t("可选模型")} value={a.model}
         options={[...new Set([a.model, ...a.models])].map((model) => [model, model] as const)} onChange={(model) => onChange({ ...a, model })} />}
       {a.needsKey && <div><p className="setup-title">API Key</p><KeyField account={`asr.${a.id}`} /></div>}
-      {a.protocol === "deepseek" && <p className="muted small">{t("已在「AI 模型」里填过 DeepSeek Key 的话，这里可以留空。")}</p>}
+      {["deepseek", "mimo", "openai"].includes(a.id) && <p className="muted small">{t("已在「AI 模型」里配置同一服务商的 Key，这里可以留空。")}</p>}
       <div className="row-actions">
         <span className="spacer" />
         {a.keyUrl && <button className="btn ghost sm" onClick={() => openUrl(a.keyUrl!)}><ExternalLink size={13} /> {t("获取 Key")}</button>}
