@@ -60,6 +60,7 @@ Understand overseas podcasts and YouTube on your phone: bilingual subtitles, dee
 - macOS（编 iOS 必须）或 macOS / Linux / Windows（只编 Android）
 - Node 20+、[Rust](https://rustup.rs)
 - iOS：Xcode 16+，一个 Apple ID（免费账号就能装到自己手机，7 天后要重新装；付费开发者账号是一年）
+- 重新生成 iOS 工程或运行 TestFlight 脚本时需要 XcodeGen。
 - Android：Android Studio（带 SDK、NDK）、JDK 17+
 
 ```bash
@@ -79,6 +80,7 @@ npm install
 2. **换成你自己的签名。** 仓库里写的是作者的团队和 Bundle ID，你的 Apple 账号用不了：
    - 打开 `src-tauri/tauri.conf.json`，把 `identifier` 改成你自己的（例如 `com.yourname.subcast`），把 `bundle.iOS.developmentTeam` 改成你的 Team ID。
    - 用 Xcode 打开 `src-tauri/gen/apple/subcast-mobile.xcodeproj`，在 **Signing & Capabilities** 里选你的 Team，把 Bundle Identifier 改成同一个值。
+   - 完整功能版还需为 `youtube-session` 扩展选择同一个 Team，并将该目标的 `SUBCAST_CONTAINING_APP_BUNDLE_ID` 设为宿主的 Bundle Identifier。
    - Team ID 可以在 Xcode → Settings → Accounts 里看到，也可以在 [developer.apple.com/account](https://developer.apple.com/account) 的 Membership 里找到。
 
 3. 先在模拟器里试：
@@ -121,10 +123,30 @@ npm install
 
 ### 第一次打开
 
+播客播放器和朗读都可选择 2×、2.5×、3×。精读的朗读按钮旁也能直接调整语速；合成服务的速度上限由音频播放倍速补齐。
+
+使用 MiMo 套餐时，进入「设置 → AI 模型 → Coding Plan → 小米 MiMo Coding Plan」，分别填写套餐 Key 和套餐页面显示的 Base URL。支持编辑模型、测试连接，以及设为问答、导读和字幕翻译的默认模型。套餐配置与「小米 MiMo」直连 API 的 Key、接口地址分别保存。
+
+完整功能版打开 YouTube 视频时，会优先获取已有字幕（包括作者提供的字幕和 YouTube 自动字幕），再查询共享字幕。没有可用字幕时，自动使用已配置的识别服务转写音频。下载视频音频时也会检查字幕，识别完成后可离线查看。
+
+转写下载的完整音频会保存到离线缓存，默认保留 30 天。再次转写时会复用本地音频，已生成的字幕则直接从本机数据库读取。
+
+遇到 YouTube 登录验证时，在「设置 → 通用 → YouTube 访问」启用 **SubCast YouTube** Safari 扩展。在 Safari 登录 YouTube，允许扩展访问 youtube.com，再从页面菜单打开扩展并点击「连接 SubCast」。返回 App 后可以粘贴视频链接，检查字幕及一段真实音频是否可读取。已有的登录会话也可通过 Netscape 或 JSON Cookie 文件导入。
+
+扩展读取完整登录会话需要 iOS 18 或更新系统。iOS 26.2 及以上可以从 App 直接打开扩展设置。登录由 Safari 处理；App 将会话保存在本机钥匙串，不同步到 iCloud，可随时移除。网页登录仍受阻时，需要可用的网络出口；Google OAuth 不能代替公开视频的字幕、音频访问权限。
+
+完整功能版的原生隔离浏览器使用 `youtubei.js` 与 `bgutils-js`，将会话、来源证明、播放器解码及代理放在同一访问流程中。访问检查会读取字幕正文及音频片段，无法访问时显示失败，不把“已保存会话”作为访问成功。扩展源码位于 `extensions/youtube-session/`，Xcode target 由 `src-tauri/gen/apple/project.yml` 管理。
+
+访问失败时，可在同一页面导出诊断日志。日志记录会话读取状态、请求状态码、字幕和音频处理阶段，不包含 Cookie 明文、授权令牌和密钥。
+
+「设置 → 语音识别」可以选择「跟随 AI 模型」或独立的识别服务。MiMo 普通 API 与 MiMo Coding Plan 均使用 `mimo-v2.5-asr`，分别使用对应的 Key 和接口地址。套餐识别可以共用「AI 模型 → 小米 MiMo Coding Plan」中保存的 Key；首次加载时会继承套餐接口地址，也可独立修改。旧版误填在普通 MiMo 项中的套餐 Key 会自动迁移，已有套餐配置保持原值。商店版继续通过 YouTube 官方播放器播放，不下载 YouTube 音频。
+
 1. **设置 → 语音识别 / AI 模型**，填一个 API Key。最省事的是 [DeepSeek](https://platform.deepseek.com)：识别和问答共用一个 Key。只看有官方字幕的视频、只用乔木精读的话，可以不填。
 2. 在「发现」或「我的 → 订阅节目 → 添加」搜索 YouTube 频道和播客，也可粘贴频道、播放列表或单个视频链接。打开单个 YouTube 视频后，可在「本集操作」订阅发布频道。
 
 ## 改造指南
+
+使用 `--subcast-youtube-check=<videoId>` 启动参数，可在原生窗口创建后执行一次真实字幕与音频检查。脱敏记录写入 AppData 的 `youtube-diagnostics.jsonl`，可通过 `devicectl` 读取。
 
 想基于这个项目做自己的版本，先看这几处：
 

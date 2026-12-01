@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-access-status"
+description = "Enables the youtube_access_status command without any pre-configured scope."
+commands.allow = ["youtube_access_status"]
+
+[[permission]]
+identifier = "deny-youtube-access-status"
+description = "Denies the youtube_access_status command without any pre-configured scope."
+commands.deny = ["youtube_access_status"]

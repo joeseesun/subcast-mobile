@@ -439,10 +439,22 @@
           "markdownDescription": "Denies the update_glass_dock command without any pre-configured scope."
         },
         {
-          "description": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "description": "Enables the youtube_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-session",
+          "markdownDescription": "Enables the youtube_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-session",
+          "markdownDescription": "Denies the youtube_session command without any pre-configured scope."
+        },
+        {
+          "description": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-youtube-session`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-register-listener`\n- `allow-remove-listener`"
+          "markdownDescription": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-youtube-session`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-register-listener`\n- `allow-remove-listener`"
         }
       ]
     }

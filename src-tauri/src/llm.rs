@@ -19,6 +19,19 @@ pub struct Provider {
     pub model: String,
 }
 
+impl Provider {
+    fn is_mimo(&self) -> bool {
+        matches!(self.id.as_str(), "mimo" | "mimo-coding-plan")
+    }
+}
+
+pub fn authorize(request: reqwest::RequestBuilder, provider: &Provider, key: &str) -> reqwest::RequestBuilder {
+    if key.is_empty() { return request; }
+    if provider.is_mimo() { return request.header("api-key", key); }
+    if provider.protocol == "anthropic" { return request.header("x-api-key", key); }
+    request.bearer_auth(key)
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Message {
     pub role: String,
@@ -119,17 +132,17 @@ pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: 
     let key = get_key(&p.id);
     let anthropic = p.protocol == "anthropic";
     if anthropic && key.is_none() { return Err(anyhow!("请先在设置里填写 API Key")); }
-    let (mut completion_tokens, mut json) = (false, json_mode);
+    let (mut completion_tokens, mut json) = (p.is_mimo(), json_mode);
     let mut tries = 0;
     let res = loop {
         tries += 1;
         let req = if anthropic {
             let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
-            net::client()
+            authorize(net::client()
                 .post(anthropic_url(&p.base_url))
-                .header("x-api-key", key.clone().unwrap_or_default())
                 .header("anthropic-version", "2023-06-01")
-                .json(&json!({ "model": p.model, "max_tokens": max_tokens, "system": system, "messages": msgs, "stream": true }))
+                .json(&json!({ "model": p.model, "max_tokens": max_tokens, "system": system, "messages": msgs, "stream": true })),
+                p, key.as_deref().unwrap_or_default())
         } else {
             let mut msgs = vec![json!({"role": "system", "content": system})];
             msgs.extend(messages.iter().map(|m| json!({"role": m.role, "content": m.content})));
@@ -138,8 +151,7 @@ pub async fn chat(p: &Provider, system: &str, messages: &[Message], max_tokens: 
             if json { body["response_format"] = json!({"type": "json_object"}); }
             let mut r = net::client().post(openai_url(&p.base_url)).json(&body);
             if needs_opencode_session(&p.base_url) { r = r.header("x-opencode-session", opencode_session()); }
-            if let Some(k) = key.as_ref().filter(|k| !k.is_empty()) { r = r.bearer_auth(k); }
-            r
+            authorize(r, p, key.as_deref().unwrap_or_default())
         };
         let res = req.send().await.map_err(|e| anyhow!("连不上模型服务：{e}"))?;
         let status = res.status();

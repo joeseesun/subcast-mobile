@@ -169,6 +169,7 @@ fn resolve_key(engine: &str, protocol: &str) -> Option<String> {
         return Some(k.trim().to_string());
     }
     let fallbacks: &[&str] = match (engine, protocol) {
+        ("mimo-coding-plan", _) => &["mimo-coding-plan"],
         ("doubao", _) | (_, "doubao") => &["asr.doubao"],
         ("mimo", _) | (_, "mimo") => &["mimo"],
         ("qwen", _) | (_, "qwen") => &["qwen-cn"],

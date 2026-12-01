@@ -1,0 +1,11 @@
+{
+  "extensionDescription": { "message": "Safari の YouTube ログインセッションを、このデバイスの SubCast に接続します。" },
+  "consent": { "message": "「SubCast に接続」を選ぶと、YouTube のログインセッションを読み取り、このデバイスの SubCast 用に、このデバイスのキーチェーンにのみ保存します。" },
+  "instructions": { "message": "Safari で YouTube にログインし、この拡張機能による youtube.com へのアクセスを許可してください。" },
+  "connect": { "message": "SubCast に接続" },
+  "connecting": { "message": "接続中…" },
+  "connected": { "message": "SubCast に接続しました。セッションはこのデバイスのキーチェーンに保存されました。" },
+  "loginRequired": { "message": "利用可能な YouTube セッションがありません。Safari で YouTube にログインし、youtube.com へのアクセスを許可してください。古い iOS では iOS 18 以降への更新が必要な場合があります。" },
+  "permissionRequired": { "message": "セッションを読み取れません。Safari で youtube.com へのアクセスを許可し、再度お試しください。" },
+  "connectionFailed": { "message": "セッションを保存できません。SubCast のインストールとデバイスのロック解除を確認し、再度お試しください。" }
+}

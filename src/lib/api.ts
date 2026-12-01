@@ -55,8 +55,8 @@ export interface Segment { start: number; end: number; text: string }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
-export interface Provider { id: string; name: string; protocol: "openai" | "anthropic" | "cli"; baseUrl: string; model: string; needsKey: boolean; keyUrl?: string; models?: string[]; group?: "relay" | "provider" | "local" | "cli" }
-export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
+export interface Provider { id: string; name: string; protocol: "openai" | "anthropic" | "cli"; baseUrl: string; model: string; needsKey: boolean; keyUrl?: string; models?: string[]; group?: "relay" | "provider" | "plan" | "local" | "cli" }
+export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek" | "mimo"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
 export interface ChatMessage { role: "user" | "assistant"; content: string; /** Which model wrote an answer, for display. */ model?: string }
 
 /** An episode saved for offline listening. */
@@ -131,6 +131,12 @@ export const api = {
   exportOpml: () => invoke<string>("export_opml"),
   refreshConfig: () => invoke<void>("refresh_config"),
   prepareYoutube: () => invoke<void>("prepare_youtube"),
+  youtubeAccessStatus: () => invoke<{ connected: boolean; importedAt: string | null }>("youtube_access_status"),
+  youtubeImportSession: (content: string) => invoke<{ connected: boolean; importedAt: string | null }>("youtube_import_session", { content }),
+  youtubeDisconnect: () => invoke<void>("youtube_disconnect"),
+  youtubeCheckAccess: (videoId: string) => invoke<{ title: string; captions: number; audioAvailable: boolean }>("youtube_check_access", { videoId }),
+  youtubeSafariSettings: () => invoke<void>("youtube_safari_settings"),
+  youtubeDiagnostics: () => invoke<string>("youtube_diagnostics"),
   youtubeTracks: (episodeId: string) => invoke<{ language: string; auto: boolean }[]>("youtube_tracks", { episodeId }),
   useYoutubeTrack: (episodeId: string, language: string, auto: boolean) => invoke<Transcript>("use_youtube_track", { episodeId, language, auto }),
   translateTexts: (texts: string[], target = "zh-CN") => invoke<string[]>("translate_texts", { texts, target }),

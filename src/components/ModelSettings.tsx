@@ -39,8 +39,9 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
   const ready = (p: Provider) => !p.needsKey || keys[p.id];
   const inUse = (id: string) => settings.chatProvider === id || settings.translateProvider === id;
   const rank = (p: Provider) => inUse(p.id) ? 0 : keys[p.id] ? 1 : RECOMMENDED.includes(p.id) ? 2 + RECOMMENDED.indexOf(p.id) : 9;
-  const mine = providers.filter((p) => p.id !== "custom" && rank(p) < 9).sort((a, b) => rank(a) - rank(b)).slice(0, 3);
-  const rest = providers.filter((p) => !mine.includes(p) && p.id !== "custom");
+  const plans = providers.filter((provider) => provider.group === "plan");
+  const mine = providers.filter((p) => p.id !== "custom" && p.group !== "plan" && rank(p) < 9).sort((a, b) => rank(a) - rank(b)).slice(0, 3);
+  const rest = providers.filter((p) => !mine.includes(p) && p.id !== "custom" && p.group !== "plan");
   const custom = providers.find((item) => item.id === "custom");
   const p = providers.find((item) => item.id === editing);
   const nameOf = (id: string) => {
@@ -66,7 +67,7 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
       <Mark id={p.id} name={tr(p.name)} />
       <div><p className="ms-title">{tr(p.name)}</p>{p.needsKey && <p className="muted small">{t("API Key 存于本机钥匙串")}</p>}</div>
     </div>
-    <ProviderEditor p={p} onChange={(next) => {
+    <ProviderEditor key={p.id} p={p} onChange={(next) => {
       const latest = useStore.getState().settings;
       void saveSettings({ providers: { ...latest.providers, [next.id]: next }, ...(next.id === latest.chatProvider && next.model !== p.model ? { chatModel: "" } : {}) });
     }} />
@@ -91,6 +92,9 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
       </>}
     </SettingGroup>
 
+    <SettingGroup title="Coding Plan" footer={t("使用套餐专属 Key 和接口地址")}>
+      {plans.map(row)}
+    </SettingGroup>
     <SettingGroup title={t("API 模型")} footer={t("填 Key 使用，按量付费")}>
       {mine.map(row)}
       {custom && row(custom)}

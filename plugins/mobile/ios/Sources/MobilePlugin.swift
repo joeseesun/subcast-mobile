@@ -48,6 +48,14 @@ class MobilePlugin: Plugin {
   private var viewportObservers: [NSObjectProtocol] = []
   private weak var podcastWebView: WKWebView?
   private let editingHandler = EditingStateHandler()
+  private let youtubeAccess = YouTubeSession()
+
+  @objc public func youtubeSession(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(YouTubeSessionArgs.self)
+    DispatchQueue.main.async {
+      self.youtubeAccess.execute(invoke, args: args, host: self.manager.viewController)
+    }
+  }
 
   private static let canvasColor = UIColor { traits in
     traits.userInterfaceStyle == .dark

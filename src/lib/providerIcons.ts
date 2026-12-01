@@ -9,7 +9,7 @@ const BY_ID: Record<string, string> = {
   deepseek: "deepseek-color", siliconflow: "siliconcloud-color", openrouter: "openrouter", "opencode-go": "opencode", anthropic: "claude-color",
   openai: "openai", "google-gemini": "gemini-color", moonshot: "kimi-color", zhipu: "zhipu-color", "qwen-cn": "qwen-color", doubao: "doubao-color",
   "minimax-cn": "minimax-color", stepfun: "stepfun-color", qianfan: "wenxin-color", hunyuan: "hunyuan-color", mimo: "xiaomimimo", xai: "grok",
-  mistral: "mistral-color", groq: "groq", perplexity: "perplexity-color", nvidia: "nvidia-color", together: "together-color",
+  "mimo-coding-plan": "xiaomimimo", mistral: "mistral-color", groq: "groq", perplexity: "perplexity-color", nvidia: "nvidia-color", together: "together-color",
   fireworks: "fireworks-color", cerebras: "cerebras-color", ollama: "ollama", lmstudio: "lmstudio",
 };
 

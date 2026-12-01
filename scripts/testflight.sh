@@ -9,12 +9,22 @@ BUILD="${1:?usage: scripts/testflight.sh <build-number>}"
 source "$HOME/.appstoreconnect/subcast.env"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCHIVE="$ROOT/src-tauri/gen/apple/build/subcast-mobile_iOS.xcarchive"
-OPTS="$(mktemp -t subcast-export).plist"
-trap 'rm -f "$OPTS"' EXIT
+APPLE_PROJECT="$ROOT/src-tauri/gen/apple"
+mkdir -p "$APPLE_PROJECT/build" "$APPLE_PROJECT/Externals" "$APPLE_PROJECT/assets"
+WORK="$(mktemp -d "$APPLE_PROJECT/build/testflight.XXXXXXXX")"
+OPTS="$WORK/export.plist"
+cleanup() {
+  local status=$?
+  xcodegen generate --spec "$APPLE_PROJECT/project.yml" || status=1
+  rm -f "$OPTS"
+  exit "$status"
+}
+trap cleanup EXIT
 
 cd "$ROOT"
 node -e "const f='src-tauri/tauri.conf.json',c=require('./'+f);c.bundle.iOS.bundleVersion='$BUILD';require('fs').writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
 # The store edition: YouTube only through YouTube's own player, never downloaded (see src/lib/edition.ts).
+xcodegen generate --spec "$APPLE_PROJECT/project-base.yml"
 VITE_STORE=1 npx tauri ios build --archive-only --export-method app-store-connect --features store
 
 cat > "$OPTS" <<PLIST
@@ -32,7 +42,7 @@ cat > "$OPTS" <<PLIST
 </dict></plist>
 PLIST
 
-xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$(mktemp -d)" \
+xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$WORK" \
   -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8" \
   -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 echo "Uploaded build $BUILD. It reaches the 内部测试 group in TestFlight once Apple finishes processing."
