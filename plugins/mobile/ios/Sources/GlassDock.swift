@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 依赖 MobilePlugin.updateGlassDock 传入的 GlassDockState（由 src/components/MobileDock.tsx 生成）
+ * [OUTPUT]: 提供 GlassDock（iOS 26+ 原生 Liquid Glass 标签栏与迷你播放条）
+ * [POS]: iOS 底部 dock 的唯一原生渲染者。点按经 glass-dock-action 事件回到 Web；宽度只由屏幕决定
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
 import SwiftUI
 import UIKit
 
@@ -47,16 +53,24 @@ final class GlassDock {
       controller.safeAreaRegions = []
       controller.view.backgroundColor = .clear
       controller.view.translatesAutoresizingMaskIntoConstraints = false
+      // The dock's width comes from the screen, never from SwiftUI's ideal size: the title's
+      // maxWidth: .infinity makes that ideal huge, and at equal priority it pushed the dock to
+      // its 500pt cap, centred off both screen edges (artwork, queue and capsule corners clipped).
+      controller.sizingOptions = []
+      controller.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+      controller.view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
       parent.addChild(controller)
       parent.view.addSubview(controller.view)
       let safe = parent.view.safeAreaLayoutGuide
       let preferredWidth = controller.view.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -24)
-      preferredWidth.priority = .defaultHigh
+      preferredWidth.priority = .required - 1
       let height = controller.view.heightAnchor.constraint(equalToConstant: 0)
       NSLayoutConstraint.activate([
         controller.view.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
         controller.view.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4),
         controller.view.widthAnchor.constraint(lessThanOrEqualToConstant: 500),
+        controller.view.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 12),
+        controller.view.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -12),
         preferredWidth,
         height
       ])

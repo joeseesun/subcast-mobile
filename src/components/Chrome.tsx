@@ -1,7 +1,13 @@
+/**
+ * [INPUT]: 依赖 store 的 current/view/player，依赖 lib/library 的播放队列
+ * [OUTPUT]: 导出 MiniPlayer、Modal、AddDialog 等通用外壳组件
+ * [POS]: 全局界面外壳。MiniPlayer 是安卓与旧 iOS 的 Web 播放条；iOS 26+ 由 GlassDock.swift 原生绘制
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronLeft, ChevronRight, ClipboardPaste, Link2, ListMusic, Loader2, Plus, Search, X, Import } from "lucide-react";
+import { AudioLines, ChevronLeft, ChevronRight, ClipboardPaste, Link2, ListMusic, Loader2, Plus, Search, X, Import } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { selectionFeedback } from "../lib/feedback";
 import { useLibrary } from "../lib/library";
@@ -134,18 +140,21 @@ export function MiniPlayer() {
   const loading = useStore((s) => s.loadingSince);
   const queueCount = useLibrary((s) => s.queue.length);
   const { current, view, playing, player, time, length, openEpisode } = useStore(useShallow((s) => ({ current: s.current, view: s.view, playing: s.playing, player: s.player, time: s.time, length: s.length, openEpisode: s.openEpisode })));
+  const [coverFailed, setCoverFailed] = useState(false);
+  useEffect(() => { setCoverFailed(false); }, [current?.cover]);
   if (!current || (current.videoId && !player?.systemVideo) || view.kind === "research" || (view.kind === "episode" && view.id === current.id)) return null;
+  const pct = length > 0 && time > 0 ? Math.min(100, Math.max(0, (time / length) * 100)) : 0;
   return (
     <div className="mini">
-      <button className="play-btn sm" aria-label={playing || loading ? t("暂停") : t("播放")} onClick={() => player?.toggle()} disabled={!player} aria-busy={!!loading}>{loading ? <Loader2 size={16} className="spin" /> : playing ? <BrandGlyph name="pause" size={19} /> : <BrandGlyph name="play" size={19} />}</button>
       <button className="mini-open" onClick={() => openEpisode(current)}>
-        {current.cover && <img className="mini-cover" src={current.cover} alt="" />}
+        {current.cover && !coverFailed ? <img className="mini-cover" src={current.cover} alt="" onError={() => setCoverFailed(true)} /> : <span className="mini-cover mini-cover-empty" aria-hidden><AudioLines size={18} /></span>}
         <span className="mini-meta">
-        <span className="ep-name"><ZhText text={current.title} /></span>
-        {current.showTitle && current.showId !== "single" && <span className="meta-line">{showName(current.showTitle)}</span>}
-        <span className="mini-progress"><i style={{ width: `${length ? (time / length) * 100 : 0}%` }} /></span>
+          <span className="ep-name"><ZhText text={current.title} /></span>
+          {current.showTitle && current.showId !== "single" && <span className="meta-line">{showName(current.showTitle)}</span>}
+          {pct > 0 && <span className="mini-progress"><i style={{ width: `${pct}%` }} /></span>}
         </span>
       </button>
+      <button className="play-btn sm" aria-label={playing || loading ? t("暂停") : t("播放")} onClick={() => player?.toggle()} disabled={!player} aria-busy={!!loading}>{loading ? <Loader2 size={16} className="spin" /> : playing ? <BrandGlyph name="pause" size={19} /> : <BrandGlyph name="play" size={19} />}</button>
       <button className="mini-queue-btn" aria-label={t("播放列表")} onClick={() => useLibrary.getState().setQueueOpen(true)}>
         <ListMusic size={18} />
         {queueCount > 0 && <span className="mini-queue-badge">{queueCount > 99 ? "99+" : queueCount}</span>}
