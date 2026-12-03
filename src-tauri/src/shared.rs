@@ -189,6 +189,19 @@ struct ClientInfo {
     install: String,
 }
 
+/// The server takes only start, end and text per line, and rejects any other field (400 unknown_field).
+/// Word timings and speaker labels stay on this device.
+#[derive(Serialize)]
+struct UploadSegment<'a> {
+    start: f64,
+    end: f64,
+    text: &'a str,
+}
+
+fn upload_segments(segments: &[Segment]) -> Vec<UploadSegment<'_>> {
+    segments.iter().map(|s| UploadSegment { start: s.start, end: s.end, text: &s.text }).collect()
+}
+
 #[derive(Serialize)]
 struct Upload<'a> {
     keys: &'a [String],
@@ -198,7 +211,7 @@ struct Upload<'a> {
     source: &'a str,
     model: &'a str,
     language: &'a str,
-    segments: &'a [Segment],
+    segments: &'a [UploadSegment<'a>],
     translation: Option<UploadTranslation>,
     client: ClientInfo,
 }
@@ -228,6 +241,7 @@ pub async fn upload(keys: &[String], meta: UploadMeta, segments: &[Segment]) -> 
 
 /// Like `upload`, naming the translation's engine (llm | google) and model.
 pub async fn upload_with(keys: &[String], meta: UploadMeta, segments: &[Segment], engine: &str, tr_model: &str) -> anyhow::Result<String> {
+    let slim = upload_segments(segments);
     let body = Upload {
         keys,
         title: &meta.title,
@@ -236,7 +250,7 @@ pub async fn upload_with(keys: &[String], meta: UploadMeta, segments: &[Segment]
         source: &meta.source,
         model: &meta.model,
         language: &meta.language,
-        segments,
+        segments: &slim,
         translation: meta.translation.map(|(lang, items)| UploadTranslation { lang, engine: engine.into(), model: tr_model.into(), items }),
         client: ClientInfo { app: "subcast", version: env!("CARGO_PKG_VERSION"), install: meta.install },
     };
@@ -255,6 +269,13 @@ pub fn into_transcript(episode_id: &str, hit: Shared) -> Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_sends_only_start_end_text() {
+        let seg = Segment { start: 1.0, end: 2.0, text: "你好".into() };
+        let v = serde_json::to_value(upload_segments(&[seg])).unwrap();
+        assert_eq!(v, serde_json::json!([{ "start": 1.0, "end": 2.0, "text": "你好" }]));
+    }
 
     #[test]
     fn episode_keys() {

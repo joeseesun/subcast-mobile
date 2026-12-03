@@ -109,6 +109,8 @@
 .deep-head.ra-on .deep-badge-text { display: none; }
 .deep-head.ra-on .deep-badge { padding-inline: 7px; }
 .deep-head.ra-on > .icon-btn { display: none; }
+/* 朗读时只留播放条：复制、更多等按钮一律收起，窄屏一行放得下。 */
+.deep-head.ra-on > :not(.ra-bar, .read-along, .deep-badge, .spacer) { display: none; }
 .deep-body .ra-s { border-radius: 4px; transition: background-color .2s ease; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .deep-body .ra-s.on { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 ::highlight(ra-spoken) { color: var(--accent-text); }
