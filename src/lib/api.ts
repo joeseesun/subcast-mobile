@@ -52,6 +52,10 @@ let blobMutatedHook: ((episodeId: string, kind: string) => void) | null = null;
 export function setBlobMutatedHook(fn: (episodeId: string, kind: string) => void) {
   blobMutatedHook = fn;
 }
+let transcriptMutatedHook: ((episodeId: string) => void) | null = null;
+export function setTranscriptMutatedHook(fn: (episodeId: string) => void) {
+  transcriptMutatedHook = fn;
+}
 let keyMutatedHook: ((provider: string) => void) | null = null;
 export function setKeyMutatedHook(fn: (provider: string) => void) {
   keyMutatedHook = fn;
@@ -120,9 +124,16 @@ export const api = {
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
   fetchOfficialTranscript: (episodeId: string, lang?: string) => invoke<Transcript | null>("fetch_official_transcript", { episodeId, lang }),
   officialTranscriptDoc: (episodeId: string) => invoke<string | null>("official_transcript_doc", { episodeId }),
-  transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr) => invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null }),
-  saveTranscript: (episodeId: string, source: string, language: string, segments: Segment[]) =>
-    invoke<Transcript>("save_transcript", { episodeId, source, language, segments }),
+  transcribe: async (episodeId: string, model: string, language: string, cloud?: CloudAsr) => {
+    const t = await invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null });
+    transcriptMutatedHook?.(episodeId);
+    return t;
+  },
+  saveTranscript: async (episodeId: string, source: string, language: string, segments: Segment[]) => {
+    const t = await invoke<Transcript>("save_transcript", { episodeId, source, language, segments });
+    transcriptMutatedHook?.(episodeId);
+    return t;
+  },
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   /** Phones transcribe in the cloud only: one stand-in "model" that is always ready (the service is settings.asrEngine). */
   asrModels: async (): Promise<ModelInfo[]> => [{ id: "cloud", name: "云端识别", sizeMb: 0, note: "", installed: true }], // i18n-ignore (stand-in, never shown)

@@ -434,8 +434,16 @@ pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
         "INSERT OR REPLACE INTO transcripts(episode_id,source,language,segments,created_at) VALUES(?1,?2,?3,?4,?5)",
         params![t.episode_id, t.source, t.language, serde_json::to_string(&t.segments)?, now_ms()],
     )?;
-    // A new transcript invalidates translations and summaries made from the old one.
-    conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'official-doc')", [&t.episode_id])?;
+    // A new transcript invalidates segment-aligned translations, while keeping synced guides,
+    // deep-reads, highlights, quotes, chapters, Q&A, and episode metadata intact.
+    conn.execute(
+        "DELETE FROM blobs WHERE episode_id=?1 AND kind IN ('zh', 'zh-engine', 'zh-tier', 'zh-model', 'zh-prompt-v')",
+        [&t.episode_id],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_blobs WHERE episode_id=?1 AND kind = 'zh'",
+        [&t.episode_id],
+    )?;
     Ok(())
 }
 
@@ -465,20 +473,25 @@ pub fn is_synced_blob(episode_id: &str, kind: &str) -> bool {
         "summary"
             | "summary-from"
             | "summary-model"
+            | "summary-lang"
             | "deep-read"
             | "article"
+            | "article-from"
+            | "article-lang"
+            | "article-model"
             | "chat"
             | "chat-archive"
             | "highlights"
             | "ai-quotes"
             | "ai-chapters"
+            | "chapters-from"
             | "notes-zh"
     )
 }
 
 pub fn set_blob(conn: &Connection, id: &str, kind: &str, data: &str) -> Result<()> {
     conn.execute("INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)", params![id, kind, data])?;
-    if is_synced_blob(id, kind) {
+    if is_synced_blob(id, kind) || (kind == "zh" && !matches!(id, "_app" | "_sync" | "learn" | "stats")) {
         conn.execute(
             "INSERT OR REPLACE INTO sync_blobs(episode_id,kind,updated_at) VALUES(?1,?2,?3)",
             params![id, kind, now_ms()],
@@ -665,7 +678,7 @@ pub fn list_synced_blobs(conn: &Connection) -> Result<Vec<SyncBlobRow>> {
         "SELECT b.episode_id, b.kind, b.data, COALESCE(s.updated_at, 1)
          FROM blobs b
          LEFT JOIN sync_blobs s ON s.episode_id = b.episode_id AND s.kind = b.kind
-         WHERE b.kind IN ('summary','summary-from','summary-model','deep-read','article','chat','chat-archive','highlights','ai-quotes','ai-chapters','notes-zh','favorites','notes')
+         WHERE b.kind IN ('summary','summary-from','summary-model','summary-lang','deep-read','article','article-from','article-lang','article-model','chat','chat-archive','highlights','ai-quotes','ai-chapters','chapters-from','notes-zh','favorites','notes')
            AND b.data != ''",
     )?;
     let rows = st.query_map([], |r| {
@@ -681,6 +694,105 @@ pub fn list_synced_blobs(conn: &Connection) -> Result<Vec<SyncBlobRow>> {
         .into_iter()
         .filter(|row| is_synced_blob(&row.episode_id, &row.kind))
         .collect())
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncTranscriptRow {
+    pub episode_id: String,
+    pub source: String,
+    pub language: String,
+    pub segments_json: String,
+    pub created_at: i64,
+}
+
+pub fn list_transcripts_for_sync(conn: &Connection) -> Result<Vec<SyncTranscriptRow>> {
+    let mut st = conn.prepare(
+        "SELECT episode_id, source, language, segments, created_at FROM transcripts WHERE segments != '[]'",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(SyncTranscriptRow {
+            episode_id: r.get(0)?,
+            source: r.get(1)?,
+            language: r.get(2)?,
+            segments_json: r.get(3)?,
+            created_at: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_blob_with_ts(conn: &Connection, id: &str, kind: &str) -> Result<Option<(String, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT b.data, COALESCE(s.updated_at, 0)
+             FROM blobs b
+             LEFT JOIN sync_blobs s ON s.episode_id = b.episode_id AND s.kind = b.kind
+             WHERE b.episode_id = ?1 AND b.kind = ?2",
+            params![id, kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+pub fn apply_sync_transcript_raw(
+    conn: &Connection,
+    episode_id: &str,
+    source: &str,
+    language: &str,
+    segments_json: &str,
+    updated_at: i64,
+    zh_json: Option<&str>,
+    zh_engine: Option<&str>,
+    zh_tier: Option<&str>,
+    zh_model: Option<&str>,
+    zh_prompt_v: Option<&str>,
+    asr_meta: Option<&str>,
+) -> Result<()> {
+    let prev_segments: Option<String> = conn
+        .query_row("SELECT segments FROM transcripts WHERE episode_id=?1", [episode_id], |r| r.get(0))
+        .optional()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO transcripts(episode_id,source,language,segments,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![episode_id, source, language, segments_json, updated_at.max(1)],
+    )?;
+    if let Some(zh) = zh_json {
+        conn.execute(
+            "INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,'zh',?2)",
+            params![episode_id, zh],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_blobs(episode_id,kind,updated_at) VALUES(?1,'zh',?2)",
+            params![episode_id, updated_at.max(1)],
+        )?;
+        for (kind, val) in [
+            ("zh-engine", zh_engine),
+            ("zh-tier", zh_tier),
+            ("zh-model", zh_model),
+            ("zh-prompt-v", zh_prompt_v),
+        ] {
+            if let Some(v) = val.filter(|s| !s.is_empty()) {
+                conn.execute(
+                    "INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)",
+                    params![episode_id, kind, v],
+                )?;
+            } else {
+                conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind=?2", params![episode_id, kind])?;
+            }
+        }
+    } else if prev_segments.as_deref() != Some(segments_json) {
+        conn.execute(
+            "DELETE FROM blobs WHERE episode_id=?1 AND kind IN ('zh','zh-engine','zh-tier','zh-model','zh-prompt-v')",
+            [episode_id],
+        )?;
+        conn.execute("DELETE FROM sync_blobs WHERE episode_id=?1 AND kind='zh'", [episode_id])?;
+    }
+    if let Some(meta) = asr_meta.filter(|s| !s.is_empty()) {
+        conn.execute(
+            "INSERT OR REPLACE INTO blobs(episode_id,kind,data) VALUES(?1,'asr-meta',?2)",
+            params![episode_id, meta],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn apply_sync_blob_raw(
@@ -907,5 +1019,45 @@ mod tests {
 
         assert_eq!(mark_show_watched(&conn, "s1").unwrap(), 2);
         assert_eq!(list_shows(&conn).unwrap()[0].unplayed, 0);
+    }
+
+    #[test]
+    fn save_transcript_keeps_synced_reading_blobs() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let show = Show { id: "s1".into(), kind: "podcast".into(), title: "S1".into(), feed_url: "https://x/rss".into(), ..Default::default() };
+        upsert_show(&conn, &show).unwrap();
+        upsert_episodes(&mut conn, &[Episode { id: "e1".into(), show_id: "s1".into(), guid: "g1".into(), title: "Ep".into(), ..Default::default() }]).unwrap();
+        for (k, v) in [
+            ("summary", "guide"),
+            ("article", "deep article"),
+            ("deep-read", "<p>deep</p>"),
+            ("highlights", "[]"),
+            ("ai-quotes", "[]"),
+            ("ai-chapters", "[]"),
+            ("notes-zh", "[]"),
+            ("zh", r#"["你好"]"#),
+            ("zh-engine", "llm"),
+            ("zh-tier", "refined"),
+        ] {
+            set_blob(&conn, "e1", k, v).unwrap();
+        }
+        save_transcript(
+            &conn,
+            &Transcript {
+                episode_id: "e1".into(),
+                source: "qwen3".into(),
+                language: "en".into(),
+                segments: vec![Segment { start: 0.0, end: 1.0, text: "Hello".into(), words: None, speaker: None }],
+            },
+        )
+        .unwrap();
+        assert_eq!(get_blob(&conn, "e1", "zh").unwrap(), None);
+        assert_eq!(get_blob(&conn, "e1", "zh-engine").unwrap(), None);
+        assert_eq!(get_blob(&conn, "e1", "zh-tier").unwrap(), None);
+        assert_eq!(get_blob(&conn, "e1", "summary").unwrap().as_deref(), Some("guide"));
+        assert_eq!(get_blob(&conn, "e1", "article").unwrap().as_deref(), Some("deep article"));
+        assert_eq!(get_blob(&conn, "e1", "deep-read").unwrap().as_deref(), Some("<p>deep</p>"));
+        assert_eq!(get_blob(&conn, "e1", "ai-quotes").unwrap().as_deref(), Some("[]"));
+        assert_eq!(get_blob(&conn, "e1", "ai-chapters").unwrap().as_deref(), Some("[]"));
     }
 }

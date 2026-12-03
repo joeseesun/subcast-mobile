@@ -1765,7 +1765,10 @@ fn set_settings(state: State<'_, AppState>, settings: Value) -> Res<()> {
         .map_err(e)?
         .and_then(|r| serde_json::from_str(&r).ok())
         .unwrap_or(Value::Null);
-    if sync::extract_ai_settings(&prev) != sync::extract_ai_settings(&settings) {
+    let sync_models = settings["sync"]["syncAiModels"].as_bool().unwrap_or(false);
+    if sync::extract_ai_settings_for_config(&prev, sync_models)
+        != sync::extract_ai_settings_for_config(&settings, sync_models)
+    {
         let _ = db::set_setting(&conn, "sync.ai_updated_at", &now_ms().to_string());
     }
     db::set_setting(&conn, "app", &settings.to_string()).map_err(e)

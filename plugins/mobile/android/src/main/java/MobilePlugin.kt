@@ -14,11 +14,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Looper
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Patterns
 import android.view.HapticFeedbackConstants
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.result.ActivityResult
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -45,6 +50,12 @@ class ShareArgs {
     var path: String? = null
     var mime: String? = null
     var title: String? = null
+}
+
+@InvokeArg
+class ExportPdfArgs {
+    var title: String = ""
+    var html: String = ""
 }
 
 @InvokeArg
@@ -94,6 +105,7 @@ class PodcastAudioArgs {
 class MobilePlugin(private val activity: Activity) : Plugin(activity) {
     private var askedNotifications = false
     private var pluginWebView: WebView? = null
+    private var pdfWebView: WebView? = null
     private val podcast by lazy { PodcastAudio(activity.applicationContext) }
 
     companion object {
@@ -367,6 +379,70 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         activity.startActivity(chooser)
         invoke.resolve()
+    }
+
+    /** Renders an A4 HTML document into Android's native PDF print/save flow. */
+    @Command
+    fun exportPdf(invoke: Invoke) {
+        val args = invoke.parseArgs(ExportPdfArgs::class.java)
+        runOnMain {
+            pdfWebView?.destroy()
+            pdfWebView = null
+
+            val wv = WebView(activity)
+            wv.settings.apply {
+                javaScriptEnabled = false
+                allowFileAccess = false
+                allowContentAccess = false
+                defaultTextEncodingName = "utf-8"
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            pdfWebView = wv
+
+            var finished = false
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String?) {
+                    if (finished) return
+                    finished = true
+                    val jobName = args.title.trim()
+                        .replace(Regex("[/\\\\:*?\"<>|\\r\\n]+"), "_")
+                        .take(80)
+                        .ifEmpty { "SubCast" }
+                    val printManager = activity.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                    if (printManager == null) {
+                        view.destroy()
+                        if (pdfWebView === view) pdfWebView = null
+                        invoke.reject("PDF export unavailable")
+                        return
+                    }
+                    try {
+                        val adapter = view.createPrintDocumentAdapter(jobName)
+                        val attrs = PrintAttributes.Builder()
+                            .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                            .setResolution(PrintAttributes.Resolution("pdf", "pdf", 300, 300))
+                            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+                            .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
+                            .build()
+                        printManager.print(jobName, adapter, attrs)
+                        invoke.resolve(JSObject().apply { put("ok", true) })
+                    } catch (e: Exception) {
+                        view.destroy()
+                        if (pdfWebView === view) pdfWebView = null
+                        invoke.reject(e.message ?: "PDF export failed")
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (finished || !request.isForMainFrame) return
+                    finished = true
+                    view.destroy()
+                    if (pdfWebView === view) pdfWebView = null
+                    invoke.reject(error.description?.toString() ?: "PDF export failed")
+                }
+            }
+            wv.loadDataWithBaseURL("https://subcast.local/", args.html, "text/html", "UTF-8", null)
+        }
     }
 
     @Command

@@ -72,6 +72,39 @@ export function startJobListeners() {
       patch("asr", p.episodeId, { ...job, stage: p.stage as AsrJob["stage"], progress: p.progress, message: p.message ?? undefined });
     }
   });
+  window.addEventListener("subcast-sync-applied", () => {
+    const state = useJobs.getState();
+    const ids = Object.keys(state.transcripts);
+    for (const id of ids) {
+      const asr = state.asr[id];
+      const trRunning = state.translations[id]?.running;
+      if (trRunning || (asr && (asr.stage === "download" || asr.stage === "transcribe"))) continue;
+      void api.loadTranscript(id).then(async (fresh) => {
+        if (!fresh) return;
+        const cur = useJobs.getState().transcripts[id];
+        const segChanged = !cur
+          || cur.source !== fresh.source
+          || cur.segments.length !== fresh.segments.length
+          || cur.segments[0]?.text !== fresh.segments[0]?.text;
+        if (segChanged) {
+          patch("transcripts", id, fresh);
+          patch("officialChecked", id, "found");
+          patch("transcriptUpdatedAt", id, Date.now());
+        }
+        await loadTranslation(id, fresh.segments.length, true);
+      }).catch(() => {});
+    }
+    const curEp = useStore.getState().current;
+    if (curEp && !state.transcripts[curEp.id]) {
+      void api.loadTranscript(curEp.id).then(async (fresh) => {
+        if (!fresh) return;
+        patch("transcripts", curEp.id, fresh);
+        patch("officialChecked", curEp.id, "found");
+        patch("transcriptUpdatedAt", curEp.id, Date.now());
+        await loadTranslation(curEp.id, fresh.segments.length, true);
+      }).catch(() => {});
+    }
+  });
 }
 
 /** Cached transcript, else the shared library (which may already carry someone else's Chinese translation),

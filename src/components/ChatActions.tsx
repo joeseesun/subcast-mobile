@@ -7,7 +7,7 @@ import { exportChatPdf } from "../lib/exportPdf";
 import { date } from "../lib/format";
 import { t } from "../lib/i18n";
 import { showName } from "../lib/picks";
-import { IS_IOS } from "../lib/platform";
+import { CAN_EXPORT_PDF } from "../lib/platform";
 import { selectionFeedback } from "../lib/feedback";
 import { useStore } from "../store";
 import { MobileSheet } from "./MobileSheet";
@@ -123,7 +123,7 @@ export function HistoryMenu({ archive, ep, current, onRestore, onDelete }: { arc
             </div>
           ))}
           {current.length > 0 && <button type="button" onClick={() => { setOpen(false); selectionFeedback(); void toClipboard(exportChat(current, ep)); }}><Download size={18} /><span>{t("复制当前对话为 Markdown")}</span></button>}
-          {IS_IOS && current.length > 0 && (
+          {CAN_EXPORT_PDF && current.length > 0 && (
             <button type="button" onClick={() => {
               setOpen(false);
               selectionFeedback();

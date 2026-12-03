@@ -61,7 +61,19 @@ async fn run_ios<R: Runtime, T: serde::de::DeserializeOwned>(
 
 #[tauri::command]
 async fn export_pdf<R: Runtime>(app: tauri::AppHandle<R>, title: String, html: String) -> Result<Value, String> {
-    run_ios(&app, "exportPdf", serde_json::json!({ "title": title, "html": html })).await
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let handle = app.state::<Mobile<R>>().0.clone().ok_or("no native plugin")?;
+        handle
+            .run_mobile_plugin_async("exportPdf", serde_json::json!({ "title": title, "html": html }))
+            .await
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = (app, title, html);
+        Err("only on phones".into())
+    }
 }
 
 #[tauri::command]

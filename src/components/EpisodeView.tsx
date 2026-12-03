@@ -25,7 +25,7 @@ import { isNoted, notedKeys, useNotes } from "../lib/notes";
 import { episodePlatformLinks } from "../lib/sourceLinks";
 import { buildEpisodeMarkdown, exportSubtitleContent } from "../lib/exportMd";
 import { exportEpisodePdf, exportSubtitlePdf } from "../lib/exportPdf";
-import { IS_IOS } from "../lib/platform";
+import { CAN_EXPORT_PDF } from "../lib/platform";
 import { clearReadingSelection, hasActiveSelection, isHorizontallyScrollable } from "../lib/selection";
 import { LineActions, openLineActions } from "./LineActions";
 import { useLongPress } from "../lib/longPress";
@@ -770,7 +770,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
           <span>{t("复制全文 Markdown")}</span>
           <small>{t("一键复制到剪贴板")}</small>
         </button>
-        {IS_IOS && (
+        {CAN_EXPORT_PDF && (
           <button onClick={async () => {
             setSheet(null);
             try {
@@ -801,7 +801,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
             <small>{desc}</small>
           </button>
         ))}
-        {IS_IOS && (
+        {CAN_EXPORT_PDF && (
           <button onClick={async () => {
             setSheet(null);
             try {

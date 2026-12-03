@@ -1,7 +1,7 @@
 // Cross-device sync state & auto-sync scheduler for E2EE Cloud Sync, iCloud Drive, and WebDAV.
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { api, errorText, setBlobMutatedHook, setKeyMutatedHook, type BackendSyncSummary, type SyncReport, type SyncStatus } from "./api";
+import { api, errorText, setBlobMutatedHook, setKeyMutatedHook, setTranscriptMutatedHook, type BackendSyncSummary, type SyncReport, type SyncStatus } from "./api";
 import { IS_MAC, setLang, t, tr } from "./i18n";
 import { loadFavorites } from "./library";
 import { loadNotes } from "./notes";
@@ -19,14 +19,21 @@ const SYNCED_BLOBS = new Set([
   "summary",
   "summary-from",
   "summary-model",
+  "summary-lang",
   "deep-read",
   "article",
+  "article-from",
+  "article-lang",
+  "article-model",
   "chat",
   "chat-archive",
   "ai-chapters",
+  "chapters-from",
   "ai-quotes",
   "highlights",
   "notes-zh",
+  "zh",
+  "zh-tier",
   "favorites",
   "notes",
 ]);
@@ -56,7 +63,7 @@ function summarizeReport(report: SyncReport): { text: string; hasError: boolean 
   if (added > 0) parts.push(t("新增 {n} 个订阅", { n: added }));
   if (removed > 0) parts.push(t("移除 {n} 个订阅", { n: removed }));
   if (eps > 0) parts.push(t("更新 {n} 集进度", { n: eps }));
-  if (content > 0) parts.push(t("更新 {n} 集导读/问答", { n: content }));
+  if (content > 0) parts.push(t("更新 {n} 集字幕/导读/精读", { n: content }));
   if (ai > 0) parts.push(t("更新 {n} 项 AI 配置与密钥", { n: ai }));
   if (errs.length) {
     return { text: t("部分同步失败：{err}", { err: errs[0] }), hasError: true };
@@ -152,8 +159,16 @@ export function autoSyncIfDue(minIntervalMs = 2 * 60_000) {
   void useSyncState.getState().run(undefined, { quiet: true });
 }
 
-const AI_PATCH_KEYS = new Set([
+const AI_ASSET_PATCH_KEYS = new Set([
   "providers",
+  "chatPrompt",
+  "chatPromptOn",
+  "quickPrompts",
+  "cloudAsr",
+  "ttsServices",
+]);
+
+const AI_MODEL_PATCH_KEYS = new Set([
   "chatProvider",
   "chatModel",
   "translateProvider",
@@ -166,17 +181,6 @@ const AI_PATCH_KEYS = new Set([
   "reviewModel",
   "modelChosen",
   "thinkingMode",
-  "chatPrompt",
-  "chatPromptOn",
-  "quickPrompts",
-  "asrEngine",
-  "cloudAsr",
-  "asrLanguage",
-  "ttsEngine",
-  "ttsServices",
-  "ttsRate",
-  "ttsVoice",
-  "ttsResource",
 ]);
 
 let autoSyncStarted = false;
@@ -187,6 +191,10 @@ export function startAutoSync() {
   autoSyncStarted = true;
   setBlobMutatedHook((episodeId, kind) => {
     if (episodeId === "_sync" || !SYNCED_BLOBS.has(kind)) return;
+    if (useStore.getState().settings.sync?.syncContent === false) return;
+    scheduleAutoSync(kind === "zh" ? 6000 : 4000);
+  });
+  setTranscriptMutatedHook(() => {
     if (useStore.getState().settings.sync?.syncContent === false) return;
     scheduleAutoSync(4000);
   });
@@ -200,8 +208,16 @@ export function startAutoSync() {
       scheduleAutoSync(2000);
       return;
     }
-    if (useStore.getState().settings.sync?.syncAi === false) return;
-    if (Object.keys(patch).some((k) => AI_PATCH_KEYS.has(k))) scheduleAutoSync(2000);
+    const syncCfg = useStore.getState().settings.sync;
+    if (syncCfg?.syncAi === false) return;
+    const keys = Object.keys(patch);
+    if (keys.some((k) => AI_ASSET_PATCH_KEYS.has(k))) {
+      scheduleAutoSync(2000);
+      return;
+    }
+    if (syncCfg?.syncAiModels && keys.some((k) => AI_MODEL_PATCH_KEYS.has(k))) {
+      scheduleAutoSync(2000);
+    }
   });
   window.setTimeout(() => autoSyncIfDue(0), 2500);
   window.setInterval(() => autoSyncIfDue(15 * 60_000), 15 * 60_000);
