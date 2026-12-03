@@ -375,7 +375,7 @@ mod tests {
             start: 1.0,
             end: 2.0,
             text: "你好".into(),
-            words: Some(vec![WordTiming { s: 1.0, e: 2.0, w: "你好".into(), score: None, sb: None, eb: None }]),
+            words: Some(vec![crate::model::WordTiming { s: 1.0, e: 2.0, w: "你好".into(), score: None, sb: None, eb: None }]),
             speaker: Some("Host".into()),
         };
         let v = serde_json::to_value(upload_segments(&[seg])).unwrap();
