@@ -92,14 +92,19 @@
 .ra-start { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 12px; border: 0; border-radius: 18px; background: var(--accent-soft); color: var(--accent-text); font: inherit; font-size: 14px; font-weight: 650; white-space: nowrap; }
 .ra-start.on { background: var(--accent); color: #fff; }
 .ra-start:disabled { opacity: .5; }
+.ra-rate { display: inline-flex; align-items: center; justify-content: center; flex: none; height: 32px; min-width: 38px; padding: 0 8px; border: 0; border-radius: 16px; background: var(--soft); color: var(--text-2); font: inherit; font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ra-rate.fast { background: var(--accent-soft); color: var(--accent-text); }
 .ra-icon { display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); }
 .ra-icon:disabled { opacity: .3; }
 .m-app .read-along .ra-icon > svg { width: 18px; height: 18px; }
 .ra-bar { display: flex; align-items: center; gap: 0; min-width: 0; }
+.ra-bar .ra-rate { height: 30px; min-width: 34px; padding: 0 7px; font-size: 12px; }
 .ra-play { display: grid; place-items: center; width: 38px; height: 38px; margin: 0 2px; padding: 0; border: 0; border-radius: 50%; background: var(--accent); color: #fff; }
 .ra-play.busy { background: var(--accent-soft); color: var(--accent-text); }
 .ra-pos { min-width: 0; padding: 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .deep-head { gap: 6px; }
+.deep-head .deep-badge { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; }
+.deep-head .deep-badge-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .deep-head.ra-on { position: sticky; top: 6px; z-index: 5; margin-inline: -8px; padding: 6px 8px; border-radius: 16px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px); box-shadow: 0 6px 20px -12px color-mix(in srgb, var(--text) 40%, transparent); }
 .deep-head.ra-on .deep-badge-text { display: none; }
 .deep-head.ra-on .deep-badge { padding-inline: 7px; }

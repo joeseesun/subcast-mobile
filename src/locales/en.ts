@@ -1211,6 +1211,7 @@ const dict: Record<string, string> = {
   "免费": "free",
   "音色 ID": "Voice ID",
   "语速": "Speed",
+  "朗读语速": "Reading speed",
   "正常": "Normal",
   "停止试听": "Stop preview",
   "试听": "Preview",
