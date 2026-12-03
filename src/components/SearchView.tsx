@@ -431,7 +431,7 @@ export function SearchView({ initialQuery, initialSubmitted, initialScope }: {
           }}
         >
           <div className="top-search search-page-input focus">
-            {isLink ? <Link2 size={18} aria-hidden /> : <Search size={18} aria-hidden />}
+            {isLink ? <Link2 size={17} aria-hidden /> : <Search size={17} aria-hidden />}
             <input
               ref={inputRef}
               type="search"
@@ -467,7 +467,7 @@ export function SearchView({ initialQuery, initialSubmitted, initialScope }: {
                   inputRef.current?.focus();
                 }}
               >
-                <X size={14} aria-hidden />
+                <X size={12} strokeWidth={3} aria-hidden />
               </button>
             ) : null}
           </div>

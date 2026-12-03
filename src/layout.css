@@ -1796,40 +1796,67 @@ html:not(.kbd-nav) :is(select, input[type="range"]):focus-visible {
   padding: 0 !important;
   overflow: hidden;
 }
+/* ---- Search header ---------------------------------------------------
+ * .m-app already pads the safe area, so the header adds only 6px.
+ * One field (icon · input · clear) plus a plain "取消": the iOS pattern.
+ * The input gets min-width:0, or it refuses to shrink and pushes the
+ * clear button out past "取消".
+ * --------------------------------------------------------------------- */
 .search-page-head {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: calc(var(--safe-top) + 8px) var(--gutter) 8px;
+  gap: 12px;
+  padding: 6px var(--gutter) 10px;
   background: var(--bg);
-  border-bottom: 1px solid var(--line);
 }
 .search-bar-form {
   flex: 1;
   min-width: 0;
 }
-.search-page-input {
+.m-app .search-page .search-page-input,
+.m-app .search-page .search-page-input.focus,
+.m-app .search-page .search-page-input:focus-within {
   height: 40px;
-  padding-inline: 12px;
+  gap: 8px;
+  padding: 0 8px 0 12px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--text) 5.5%, transparent);
-  border: 1px solid transparent;
+  border: 0;
+  box-shadow: none;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--muted);
+}
+.search-page-input > svg {
+  flex: none;
 }
 .search-page-input input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: 40px;
   font-size: 16px;
-  height: 38px;
+  caret-color: var(--accent);
+}
+.search-page-input input::-webkit-search-cancel-button,
+.search-page-input input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  display: none;
+}
+.search-page-input .search-clear-btn {
+  width: 20px; height: 20px; min-width: 20px; min-height: 20px;
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+  color: var(--bg);
 }
 .search-cancel-btn {
   flex: none;
   min-height: 40px;
-  padding: 0 6px;
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--accent-text);
   font: inherit;
-  font-size: 15.5px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 500;
 }
 .search-cancel-btn:active {
   opacity: 0.65;
@@ -1841,7 +1868,7 @@ html:not(.kbd-nav) :is(select, input[type="range"]):focus-visible {
   gap: 8px;
   overflow-x: auto;
   scrollbar-width: none;
-  padding: 9px var(--gutter);
+  padding: 0 var(--gutter) 10px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
 }
