@@ -147,15 +147,22 @@ pub async fn existing(lists: &[Vec<String>], lang: &str) -> Vec<bool> {
 }
 
 const GUIDES: &str = "https://subcast.qiaomu.ai/api/v1/guides";
+const ARTICLES: &str = "https://subcast.qiaomu.ai/api/v1/articles";
+const CHAPTERS: &str = "https://subcast.qiaomu.ai/api/v1/chapters";
 
-/// Someone's 导读 for this episode in `lang` (Markdown), if shared.
-pub async fn lookup_guide(keys: &[String], lang: &str) -> Option<String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedChapter {
+    pub start: f64,
+    pub title: String,
+}
+
+async fn lookup_doc(endpoint: &str, keys: &[String], lang: &str) -> Option<String> {
     if keys.is_empty() { return None; }
     let mut qs = keys.iter().map(|k| format!("key={}", urlencoding::encode(k))).collect::<Vec<_>>().join("&");
     if !lang.is_empty() {
         qs.push_str(&format!("&lang={}", urlencoding::encode(lang)));
     }
-    let resp = net::client().get(format!("{GUIDES}?{qs}")).timeout(Duration::from_secs(8)).send().await.ok()?;
+    let resp = net::client().get(format!("{endpoint}?{qs}")).timeout(Duration::from_secs(8)).send().await.ok()?;
     if !resp.status().is_success() { return None; }
     #[derive(Deserialize)]
     struct Hit { text: String }
@@ -163,12 +170,71 @@ pub async fn lookup_guide(keys: &[String], lang: &str) -> Option<String> {
     (!hit.text.trim().is_empty()).then_some(hit.text)
 }
 
-/// Shares a 导读 we made (anonymous, like transcripts). Returns the server's action.
-pub async fn upload_guide(keys: &[String], title: &str, show: &str, lang: &str, model: &str, text: &str, install: String) -> anyhow::Result<String> {
+async fn upload_doc(endpoint: &str, keys: &[String], title: &str, show: &str, lang: &str, model: &str, text: &str, install: String) -> anyhow::Result<String> {
     let body = serde_json::json!({ "keys": keys, "title": title, "show": show, "lang": lang, "model": model, "text": text,
         "client": { "app": "subcast", "version": env!("CARGO_PKG_VERSION"), "install": install } });
-    let resp = net::client().post(GUIDES).json(&body).timeout(Duration::from_secs(20)).send().await?;
-    if !resp.status().is_success() { anyhow::bail!("shared guides: HTTP {}", resp.status()); }
+    let resp = net::client().post(endpoint).json(&body).timeout(Duration::from_secs(20)).send().await?;
+    if !resp.status().is_success() { anyhow::bail!("shared docs: HTTP {}", resp.status()); }
+    let v: serde_json::Value = resp.json().await?;
+    Ok(v["action"].as_str().unwrap_or("").to_string())
+}
+
+/// Someone's 导读 for this episode in `lang` (Markdown), if shared.
+pub async fn lookup_guide(keys: &[String], lang: &str) -> Option<String> {
+    lookup_doc(GUIDES, keys, lang).await
+}
+
+/// Shares a 导读 we made (anonymous, like transcripts). Returns the server's action.
+pub async fn upload_guide(keys: &[String], title: &str, show: &str, lang: &str, model: &str, text: &str, install: String) -> anyhow::Result<String> {
+    upload_doc(GUIDES, keys, title, show, lang, model, text, install).await
+}
+
+/// Someone's 精读长文 for this episode in `lang` (Markdown), if shared.
+pub async fn lookup_article(keys: &[String], lang: &str) -> Option<String> {
+    lookup_doc(ARTICLES, keys, lang).await
+}
+
+/// Shares a 精读长文 we made (anonymous, like guides). Returns the server's action.
+pub async fn upload_article(keys: &[String], title: &str, show: &str, lang: &str, model: &str, text: &str, install: String) -> anyhow::Result<String> {
+    upload_doc(ARTICLES, keys, title, show, lang, model, text, install).await
+}
+
+/// Someone's AI chapters for this episode in `lang`, if shared.
+pub async fn lookup_chapters(keys: &[String], lang: &str) -> Option<Vec<SharedChapter>> {
+    if keys.is_empty() { return None; }
+    let mut qs = keys.iter().map(|k| format!("key={}", urlencoding::encode(k))).collect::<Vec<_>>().join("&");
+    if !lang.is_empty() {
+        qs.push_str(&format!("&lang={}", urlencoding::encode(lang)));
+    }
+    let resp = net::client().get(format!("{CHAPTERS}?{qs}")).timeout(Duration::from_secs(8)).send().await.ok()?;
+    if !resp.status().is_success() { return None; }
+    #[derive(Deserialize)]
+    struct Hit { chapters: Vec<SharedChapter> }
+    let hit: Hit = resp.json().await.ok()?;
+    (hit.chapters.len() >= 2).then_some(hit.chapters)
+}
+
+/// Shares AI-generated chapters for this episode (anonymous, per-language).
+pub async fn upload_chapters(
+    keys: &[String],
+    title: &str,
+    show: &str,
+    lang: &str,
+    model: &str,
+    chapters: &[SharedChapter],
+    install: String,
+) -> anyhow::Result<String> {
+    let body = serde_json::json!({
+        "keys": keys,
+        "title": title,
+        "show": show,
+        "lang": lang,
+        "model": model,
+        "chapters": chapters,
+        "client": { "app": "subcast", "version": env!("CARGO_PKG_VERSION"), "install": install }
+    });
+    let resp = net::client().post(CHAPTERS).json(&body).timeout(Duration::from_secs(15)).send().await?;
+    if !resp.status().is_success() { anyhow::bail!("shared chapters: HTTP {}", resp.status()); }
     let v: serde_json::Value = resp.json().await?;
     Ok(v["action"].as_str().unwrap_or("").to_string())
 }
@@ -177,6 +243,10 @@ pub async fn upload_guide(keys: &[String], title: &str, show: &str, lang: &str, 
 struct UploadTranslation {
     lang: String,
     engine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    #[serde(rename = "promptVersion", skip_serializing_if = "Option::is_none")]
+    prompt_version: Option<u32>,
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
     items: Vec<Option<String>>,
@@ -228,19 +298,48 @@ pub async fn upload(keys: &[String], meta: UploadMeta, segments: &[Segment]) -> 
 
 /// Like `upload`, naming the translation's engine (llm | google) and model.
 pub async fn upload_with(keys: &[String], meta: UploadMeta, segments: &[Segment], engine: &str, tr_model: &str) -> anyhow::Result<String> {
-    let body = Upload {
-        keys,
-        title: &meta.title,
-        show: &meta.show,
-        duration: meta.duration,
-        source: &meta.source,
-        model: &meta.model,
-        language: &meta.language,
-        segments,
-        translation: meta.translation.map(|(lang, items)| UploadTranslation { lang, engine: engine.into(), model: tr_model.into(), items }),
-        client: ClientInfo { app: "subcast", version: env!("CARGO_PKG_VERSION"), install: meta.install },
+    upload_with_tier(keys, meta, segments, engine, tr_model, None, None).await
+}
+
+/// Like `upload_with`, also tagging translation `tier` (google | fast | refined) and `prompt_version`.
+pub async fn upload_with_tier(
+    keys: &[String],
+    meta: UploadMeta,
+    segments: &[Segment],
+    engine: &str,
+    tr_model: &str,
+    tier: Option<&str>,
+    prompt_version: Option<u32>,
+) -> anyhow::Result<String> {
+    let send = |t: Option<String>, pv: Option<u32>, tr: Option<(String, Vec<Option<String>>)>| {
+        let body = Upload {
+            keys,
+            title: &meta.title,
+            show: &meta.show,
+            duration: meta.duration,
+            source: &meta.source,
+            model: &meta.model,
+            language: &meta.language,
+            segments,
+            translation: tr.map(|(lang, items)| UploadTranslation {
+                lang, engine: engine.into(), tier: t, prompt_version: pv, model: tr_model.into(), items,
+            }),
+            client: ClientInfo { app: "subcast", version: env!("CARGO_PKG_VERSION"), install: meta.install.clone() },
+        };
+        net::client().post(API).json(&body).timeout(Duration::from_secs(30)).send()
     };
-    let resp = net::client().post(API).json(&body).timeout(Duration::from_secs(30)).send().await?;
+    let tr_orig = meta.translation;
+    let resp = send(tier.map(str::to_string), prompt_version, tr_orig.clone()).await?;
+    let resp = if resp.status().as_u16() == 400 && (tier.is_some() || prompt_version.is_some()) {
+        let text = resp.text().await.unwrap_or_default();
+        if text.contains("unknown field") {
+            send(None, None, tr_orig).await?
+        } else {
+            anyhow::bail!("shared transcripts: HTTP 400 {text}");
+        }
+    } else {
+        resp
+    };
     if !resp.status().is_success() { anyhow::bail!("shared transcripts: HTTP {}", resp.status()); }
     let reply: UploadReply = resp.json().await?;
     Ok(reply.action.unwrap_or_default())

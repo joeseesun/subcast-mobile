@@ -47,11 +47,37 @@ pub struct Episode {
     pub watched_override: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WordTiming {
+    pub s: f64,
+    pub e: f64,
+    pub w: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    /// UTF-8 byte range [sb, eb) inside the parent Segment.text, when mapped losslessly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eb: Option<u32>,
+}
+
+impl WordTiming {
+    pub fn new(s: f64, e: f64, w: String) -> Self {
+        Self { s, e, w, score: None, sb: None, eb: None }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTiming>>,
+    /// Who speaks this line, when the source says so: WebVTT `<v Name>`, Podcasting 2.0 JSON `speaker`, or a
+    /// cloud recogniser's speaker labels. Absent otherwise (most sources): nothing is guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

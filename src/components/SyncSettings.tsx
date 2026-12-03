@@ -1,7 +1,8 @@
 // Cross-device sync settings: E2EE Cloud Sync, iCloud Drive (iOS/macOS), and WebDAV.
 import { useEffect, useId, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Check, Cloud, Copy, Eye, EyeOff, FolderOpen, Globe, Loader2, QrCode, RefreshCw, ScanLine, ShieldCheck, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Cloud, Copy, Eye, EyeOff, FolderOpen, Globe, Laptop, Loader2, QrCode, RefreshCw, ScanLine, ShieldCheck, Trash2 } from "lucide-react";
+import { DesktopAppCard } from "./DesktopAppCard";
 import { api, errorText, type BackendSyncSummary, type CloudPairingInfo, type ICloudStatus } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { IS_ANDROID, IS_MAC, t, tr } from "../lib/i18n";
@@ -60,6 +61,7 @@ export function SyncSettings() {
     run: s.run,
   })));
   const sync: SyncCfg = { ...DEFAULT_SYNC, ...(settings.sync ?? {}) };
+  const [showDesktop, setShowDesktop] = useState(false);
   const [tab, setTab] = useState<"cloud" | "icloud" | "webdav">(() => {
     if (sync.cloudEnabled) return "cloud";
     if (sync.webdavEnabled && (!IS_MAC || !sync.icloudEnabled)) return "webdav";
@@ -101,6 +103,19 @@ export function SyncSettings() {
         footer={t("在手机与电脑之间同步订阅列表、自定义节目名、播放进度、导读精读问答以及 AI 配置与 API Key。")}
       >
         <div className="sync-panel-wrap">
+          <button
+            type="button"
+            className="link-btn small sync-get-desktop"
+            aria-expanded={showDesktop}
+            onClick={() => setShowDesktop((v) => !v)}
+          >
+            <Laptop size={14} />
+            <span>{t("电脑上还没装声渡？")}</span>
+            <ChevronDown size={14} className={showDesktop ? "rot" : ""} />
+          </button>
+          {showDesktop && (
+            <DesktopAppCard hint={t("把链接发到电脑浏览器打开安装桌面版，再回来扫码配对或开启 iCloud 同步")} />
+          )}
           <div className={`engine-switch sync-cards ${IS_MAC ? "three" : ""}`}>
             {IS_MAC && (
               <button

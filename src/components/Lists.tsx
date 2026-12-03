@@ -387,7 +387,7 @@ export function LatestView() {
   const recs = useMemo(() => recommend({ shows, recent, favorites: favEps, downloads: dlEps }, 6), [shows, recent, favEps, dlEps]);
   const subscribe = async (input: string, name: string) => {
     setAdding(input);
-    try { const r = await api.addSubscription(input); await reloadShows(); if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name })); } }
+    try { const r = await api.addSubscription(input, { title: name }); await reloadShows(); if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name })); } }
     catch (err) { notify(errorText(err)); } finally { setAdding(null); }
   };
   const settingUp = useStore((s) => s.settingUp);
@@ -848,7 +848,7 @@ export function DiscoverView() {
   const add = async (input: string, title: string) => {
     setAdding(input);
     try {
-      const r = await api.addSubscription(input);
+      const r = await api.addSubscription(input, { title });
       await reloadShows();
       if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name: title })); go({ kind: "show", id: r.show.id }); }
     } catch (err) { notify(errorText(err)); } finally { setAdding(null); }
@@ -897,7 +897,8 @@ export function ChannelView({ input, meta }: { input: string; meta?: { title?: s
   const subscribe = async () => {
     setBusy(true);
     try {
-      const r = await api.addSubscription(input);
+      const chTitle = data?.show.title ?? pick?.title ?? meta?.title;
+      const r = await api.addSubscription(input, chTitle ? { title: chTitle } : undefined);
       await reloadShows();
       if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name: pick ? pickName(pick) : r.show.title })); go({ kind: "show", id: r.show.id }); }
     } catch (e) { notify(errorText(e)); } finally { setBusy(false); }

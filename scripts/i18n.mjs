@@ -8,7 +8,7 @@ import { join, relative } from "node:path";
 const root = new URL("..", import.meta.url).pathname;
 const CJK = /[\u3400-\u9fff]/;
 const walk = (dir) => readdirSync(dir).flatMap((f) => { const p = join(dir, f); return statSync(p).isDirectory() ? walk(p) : [p]; });
-const front = walk(join(root, "src")).filter((f) => /\.(tsx?)$/.test(f) && !f.includes("/locales/"));
+const front = walk(join(root, "src")).filter((f) => /\.(tsx?)$/.test(f) && !/\.test\.ts$/.test(f) && !f.includes("/locales/"));
 const unescape = (s) => s.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\`/g, "`").replace(/\\\\/g, "\\");
 
 const keys = new Map(); // key -> where
@@ -43,8 +43,11 @@ for (const file of front) {
 const RUST_SKIP = /INSERT |^章节：\{\}$|^\[\\w|\(\?i\)|感谢观看|谢谢观看|请不吝点赞|字幕by|字幕由|^ · 文稿$/;
 for (const file of walk(join(root, "src-tauri/src")).filter((f) => f.endsWith(".rs"))) {
   const src = readFileSync(file, "utf8").split("#[cfg(test)]")[0];
+  let skipping = false;
   for (const line of src.split("\n")) {
-    if (/^\s*\/\//.test(line) || /title_for|cover_for|=> "/.test(line) || line.includes("i18n-ignore")) continue;
+    if (line.includes("i18n-ignore-start")) skipping = true;
+    if (line.includes("i18n-ignore-end")) { skipping = false; continue; }
+    if (skipping || /^\s*\/\//.test(line) || /title_for|cover_for|=> "/.test(line) || line.includes("i18n-ignore")) continue;
     for (const m of line.matchAll(/"((?:[^"\\]|\\.)*[\u3400-\u9fff](?:[^"\\]|\\.)*)"/g)) if (!RUST_SKIP.test(m[1])) add(unescape(m[1]), relative(root, file));
   }
 }

@@ -285,20 +285,6 @@
   .m-app .mini { box-shadow: 0 14px 36px -12px rgba(0, 0, 0, .6), inset 0 0 0 1px rgba(255, 240, 224, .06); }
 }
 
-.ep-deep-pending {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: 6px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--soft);
-  color: var(--text-2);
-  font-size: 11px;
-  line-height: 1.4;
-  vertical-align: middle;
-}
-
 /* 13. Episode row trailing actions, played indicator, utility bar, MiniPlayer queue & QueueSheet */
 .m-app .feed-row { grid-template-columns: 60px minmax(0, 1fr) auto; gap: 0 10px; }
 .feed-actions { display: inline-flex; align-items: center; gap: 2px; }

@@ -435,7 +435,7 @@ pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
         params![t.episode_id, t.source, t.language, serde_json::to_string(&t.segments)?, now_ms()],
     )?;
     // A new transcript invalidates translations and summaries made from the old one.
-    conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx')", [&t.episode_id])?;
+    conn.execute("DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat', 'chat-archive', 'notes-full', 'ctx', 'official-doc')", [&t.episode_id])?;
     Ok(())
 }
 
@@ -819,7 +819,7 @@ mod tests {
                 episode_id: "ep_up".into(),
                 source: "asr".into(),
                 language: "zh".into(),
-                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into() }],
+                segments: vec![Segment { start: 0.0, end: 2.0, text: "hello".into(), words: None, speaker: None }],
             },
         )
         .unwrap();

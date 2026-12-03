@@ -57,7 +57,8 @@ export function setKeyMutatedHook(fn: (provider: string) => void) {
   keyMutatedHook = fn;
 }
 
-export interface Segment { start: number; end: number; text: string }
+export interface WordTiming { s: number; e: number; w: string; score?: number; sb?: number; eb?: number }
+export interface Segment { start: number; end: number; text: string; words?: WordTiming[]; speaker?: string }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
@@ -120,6 +121,8 @@ export const api = {
   fetchOfficialTranscript: (episodeId: string, lang?: string) => invoke<Transcript | null>("fetch_official_transcript", { episodeId, lang }),
   officialTranscriptDoc: (episodeId: string) => invoke<string | null>("official_transcript_doc", { episodeId }),
   transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr) => invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null }),
+  saveTranscript: (episodeId: string, source: string, language: string, segments: Segment[]) =>
+    invoke<Transcript>("save_transcript", { episodeId, source, language, segments }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   /** Phones transcribe in the cloud only: one stand-in "model" that is always ready (the service is settings.asrEngine). */
   asrModels: async (): Promise<ModelInfo[]> => [{ id: "cloud", name: "云端识别", sizeMb: 0, note: "", installed: true }], // i18n-ignore (stand-in, never shown)
@@ -131,6 +134,13 @@ export const api = {
   /** A 导读 someone shared (saved as this episode's own when found). */
   sharedGuide: (episodeId: string, lang?: string) => invoke<string | null>("shared_guide", { episodeId, lang }),
   shareGuide: (episodeId: string, text: string, model: string, lang?: string) => invoke<string>("share_guide", { episodeId, text, model, lang }),
+  /** An AI 精读 article someone shared (saved as local blob "article" when found). */
+  sharedArticle: (episodeId: string, lang?: string) => invoke<string | null>("shared_article", { episodeId, lang }),
+  shareArticle: (episodeId: string, text: string, model: string, lang?: string) => invoke<string>("share_article", { episodeId, text, model, lang }),
+  /** AI chapters someone shared (saved as local blob "ai-chapters" when found). */
+  sharedChapters: (episodeId: string, lang?: string) => invoke<{ start: number; title: string }[] | null>("shared_chapters", { episodeId, lang }),
+  shareChapters: (episodeId: string, chapters: { start: number; title: string }[], model: string, lang?: string) =>
+    invoke<string>("share_chapters", { episodeId, chapters, model, lang }),
   getBlob: (episodeId: string, kind: string) => invoke<string | null>("get_blob", { episodeId, kind }),
   setBlob: async (episodeId: string, kind: string, data: string) => {
     await invoke<void>("set_blob", { episodeId, kind, data });
@@ -159,7 +169,8 @@ export const api = {
   youtubeAudio: (videoId: string) => invoke<{ url: string }>("youtube_stream", { videoId, mode: "audio", fresh: true }),
   youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "relay-hls" | "relay-mp4" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4" }>("youtube_stream", { videoId, mode, fresh }),
   uiReady: () => invoke<{ shell: string; build: number | null }>("ui_ready"),
-  shareTranslation: (episodeId: string, engine: string, model: string, lang?: string) => invoke<string>("share_translation", { episodeId, engine, model, lang }),
+  shareTranslation: (episodeId: string, engine: string, model: string, lang?: string, tier?: "google" | "fast" | "refined", promptVersion?: number) =>
+    invoke<string>("share_translation", { episodeId, engine, model, lang, tier, promptVersion }),
   exportOpml: () => invoke<string>("export_opml"),
   refreshConfig: () => invoke<void>("refresh_config"),
   prepareYoutube: () => invoke<void>("prepare_youtube"),

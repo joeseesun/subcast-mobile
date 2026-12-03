@@ -18,12 +18,14 @@ class PanelBoundary extends Component<{ children: ReactNode }, { error: string |
     ) : this.props.children;
   }
 }
-import { ALargeSmall, Bookmark, BookOpen, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, ListMusic, ListOrdered, ListPlus, ListStart, Loader2, MessageSquare, MoonStar, Plus, RefreshCw, Share, Trash2, X } from "lucide-react";
+import { ALargeSmall, Bookmark, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, ListMusic, ListOrdered, ListPlus, ListStart, Loader2, MessageSquare, MoonStar, Plus, RefreshCw, Share, Trash2, X } from "lucide-react";
 import { SubtitleTuneHost, openSubtitleTune } from "./SubtitleTuneSheet";
 import { LIFT_MAX, LIFT_MIN, setSubLift, subLift } from "../lib/reading";
 import { isNoted, notedKeys, useNotes } from "../lib/notes";
 import { episodePlatformLinks } from "../lib/sourceLinks";
-import { buildEpisodeMarkdown } from "../lib/exportMd";
+import { buildEpisodeMarkdown, exportSubtitleContent } from "../lib/exportMd";
+import { exportEpisodePdf, exportSubtitlePdf } from "../lib/exportPdf";
+import { IS_IOS } from "../lib/platform";
 import { clearReadingSelection, hasActiveSelection, isHorizontallyScrollable } from "../lib/selection";
 import { LineActions, openLineActions } from "./LineActions";
 import { useLongPress } from "../lib/longPress";
@@ -31,11 +33,13 @@ import { DeepRead } from "./DeepRead";
 import { SkeletonEpisode } from "./Skeleton";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, errorText, type Episode } from "../lib/api";
-import { clock, date, duration, notesText } from "../lib/format";
+import { date, duration, notesText } from "../lib/format";
 import { sameFeed, showName, youtubeChannelId } from "../lib/picks";
 import { scheduleAutoSync } from "../lib/sync";
 import { isZh, useZh, useZhParagraphs } from "../lib/zh";
 import { autoTranslate, loadTranscript, useJobs } from "../lib/jobs";
+import { recognizing, useCueTrack } from "../lib/cueTrack";
+import { machineFor, usePlaceholders } from "../lib/machinePlaceholder";
 import { useStore } from "../store";
 import { ArticlePanel, ChatPanel, SummaryPanel } from "./AiPanels";
 import { QuotesPanel } from "./QuotesPanel";
@@ -133,36 +137,48 @@ function pieceIndex(ps: string[], progress: number): number {
 /** Audio episodes: the sentence being spoken, and the next one already there, faded, so reading runs ahead of
  *  the voice. Both are sentence pieces, not whole blocks, so it stays two short lines (four when bilingual). */
 function AudioSubtitles({ ep }: { ep: Episode }) {
-  const transcript = useJobs((s) => s.transcripts[ep.id]);
-  const items = useJobs((s) => s.translations[ep.id]?.items);
+  const track = useCueTrack(ep.id);
+  const placeholders = usePlaceholders((s) => s[ep.id]);
   const time = useStore((s) => (s.current?.id === ep.id ? s.time : ep.progress));
   const mode = useStore((s) => s.settings.subtitleMode);
   const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const showNext = useStore((s) => s.settings.audioNextLine === true);
   const notedLines = useNotes(notedKeys(ep.id));
-  if (!transcript) return null;
-  const segs = transcript.segments;
+  if (!track) return null;
+  if (recognizing(track, time)) {
+    return (
+      <div className="asub is-single" aria-live="off">
+        <div className="asub-line now"><p className="sub-orig">{t("识别中…")}</p></div>
+      </div>
+    );
+  }
+  const segs = track.segs;
+  const items = track.items;
   const i = Math.max(0, activeIndex(segs, time));
   const seg = segs[i];
   if (!seg) return null;
   const progress = Math.min(1, Math.max(0, (time - seg.start) / Math.max(0.5, seg.end - seg.start)));
   const cjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
   const origPs = pieces(seg.text, cjk(seg.text), true);
-  const zh = items?.[i];
+  const draftZh = items[i];
+  const zh = draftZh ?? (track.wantsZh ? machineFor(placeholders, seg.text) : undefined);
+  const zhIsPlaceholder = !draftZh && !!zh;
   const zhPs = zh ? pieces(zh, true, true) : [];
-  const hasTranslation = !!(items && items.some((x) => !!x));
+  const hasTranslation = items.some((x) => !!x) || !!zh;
   const isBilingual = mode === "bilingual" && hasTranslation;
   const k = pieceIndex(origPs, progress);
   // The translation has its own pieces; the matching one is at the same share of the block.
   const kz = zhPs.length ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9)) : 0;
   const nextSeg = segs[i + 1];
-  const nextZh = items?.[i + 1];
-  const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined };
+  const nextDraftZh = items[i + 1];
+  const nextZh = nextDraftZh ?? (nextSeg && track.wantsZh ? machineFor(placeholders, nextSeg.text) : undefined);
+  const nextIsPlaceholder = !nextDraftZh && !!nextZh;
+  const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined, placeholder: zhIsPlaceholder };
   const nextLine = k + 1 < origPs.length
-    ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined }
-    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text), true)[0], zh: nextZh ? pieces(nextZh, true, true)[0] : undefined } : null;
-  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string) => {
-    const zhEl = l.zh && mode !== "original" ? <p className="sub-zh">{l.zh}</p> : null;
+    ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined, placeholder: zhIsPlaceholder }
+    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text), true)[0], zh: nextZh ? pieces(nextZh, true, true)[0] : undefined, placeholder: nextIsPlaceholder } : null;
+  const line = (l: { orig: string; zh?: string; placeholder?: boolean }, role: "now" | "next", key: string) => {
+    const zhEl = l.zh && mode !== "original" ? <p className={`sub-zh ${l.placeholder ? "is-placeholder" : ""}`}>{l.zh}</p> : null;
     const origEl = (mode !== "translation" || !l.zh) ? <p className="sub-orig">{l.orig}</p> : null;
     return (
       <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
@@ -183,8 +199,8 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
 }
 
 function SubtitleOverlay({ ep }: { ep: Episode }) {
-  const transcript = useJobs((s) => s.transcripts[ep.id]);
-  const items = useJobs((s) => s.translations[ep.id]?.items);
+  const track = useCueTrack(ep.id);
+  const placeholders = usePlaceholders((s) => s[ep.id]);
   const mode = useStore((s) => s.settings.subtitleMode);
   const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const videoCaptions = useStore((s) => s.settings.videoCaptions !== false);
@@ -193,19 +209,22 @@ function SubtitleOverlay({ ep }: { ep: Episode }) {
   const lastTapRef = useRef(0);
   // Render only when the words change. The video clock also updates while a cue is on screen.
   const cue = useStore(useShallow(({ time }) => {
-    if (!transcript || !videoCaptions) return null;
-    const i = activeIndex(transcript.segments, time);
-    const segment = transcript.segments[i];
+    if (!track || !videoCaptions) return null;
+    if (recognizing(track, time)) return { original: t("识别中…"), translated: null, placeholder: false };
+    const i = activeIndex(track.segs, time);
+    const segment = track.segs[i];
     if (!segment || time > segment.end + 1.5) return null;
     const progress = Math.min(1, Math.max(0, (time - segment.start) / Math.max(0.5, segment.end - segment.start)));
-    const zh = items?.[i];
+    const draft = track.items[i];
+    const zh = draft ?? (track.wantsZh ? machineFor(placeholders, segment.text) : undefined);
     return {
       original: mode !== "translation" || !zh ? pieceAt(segment.text, /[\u4e00-\u9fff]/.test(segment.text), progress) : null,
       translated: zh && mode !== "original" ? pieceAt(zh, true, progress) : null,
+      placeholder: !draft && !!zh,
     };
   }));
   if (!videoCaptions || !cue) return null;
-  const zhEl = cue.translated ? <p className="sub-zh">{cue.translated}</p> : null;
+  const zhEl = cue.translated ? <p className={`sub-zh ${cue.placeholder ? "is-placeholder" : ""}`}>{cue.translated}</p> : null;
   const origEl = cue.original ? <p className="sub-orig">{cue.original}</p> : null;
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -358,40 +377,6 @@ function Notes({ ep, text, defaultOpen = false }: { ep: Episode; text: string; d
     </div>
   );
 }
-function srtStamp(t: number) {
-  const ms = Math.max(0, Math.round(t * 1000));
-  const h = Math.floor(ms / 3_600_000), m = Math.floor(ms / 60_000) % 60, s = Math.floor(ms / 1000) % 60, f = ms % 1000;
-  const p = (n: number, w = 2) => String(n).padStart(w, "0");
-  return `${p(h)}:${p(m)}:${p(s)},${p(f, 3)}`;
-}
-
-function exportSubtitleContent(ep: Episode, format: "srt" | "txt" | "md"): { text: string; name: string } | null {
-  const tr = useJobs.getState().transcripts[ep.id];
-  if (!tr?.segments.length) return null;
-  const items = useJobs.getState().translations[ep.id]?.items;
-  const { subtitleMode, subtitleOrder } = useStore.getState().settings;
-  const origFirst = subtitleOrder === "orig-first";
-  const linesFor = (orig: string, zh?: string | null) => {
-    const z = zh?.trim() || "";
-    if (subtitleMode === "original") return [orig];
-    if (subtitleMode === "translation") return z ? [z] : [orig];
-    if (!z) return [orig];
-    return origFirst ? [orig, z] : [z, orig];
-  };
-  let text = "";
-  if (format === "srt") {
-    text = tr.segments.map((seg, i) => `${i + 1}\n${srtStamp(seg.start)} --> ${srtStamp(seg.end)}\n${linesFor(seg.text, items?.[i]).join("\n")}\n`).join("\n");
-  } else if (format === "txt") {
-    text = tr.segments.map((seg, i) => `[${clock(seg.start)}] ${linesFor(seg.text, items?.[i]).join("\n")}`).join("\n\n");
-  } else {
-    const show = ep.showTitle && ep.showId !== "single" ? `\n> ${showName(ep.showTitle)}\n` : "";
-    const body = tr.segments.map((seg, i) => `- **${clock(seg.start)}** ${linesFor(seg.text, items?.[i]).join("  \n  ")}`).join("\n");
-    text = `# ${ep.title}\n${show}\n${body}\n`;
-  }
-  const safe = ep.title.replace(/[/\\:*?"<>|]/g, "_").trim().slice(0, 48) || "subtitles";
-  return { text, name: `${safe}.${format}` };
-}
-
 /** Save for offline listening, queue, watched status, chapters, AI chapters, PKM export, platform comments, and subtitle export. */
 function EpisodeActions({
   ep, chapterCount, hasOfficialChapters, onChapters, onExport, onPkm, close,
@@ -577,6 +562,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
   const [favMotion, setFavMotion] = useState(0);
   // Translate foreign-language subtitles whichever tab is open: the video's subtitles need the Chinese too.
   const transcript = useJobs((s) => s.transcripts[ep.id]);
+  const hasCueTrack = !!useCueTrack(ep.id);
   const mode = useStore((s) => s.settings.subtitleMode);
   const audioCaptions = useStore((s) => s.settings.audioCaptions !== false);
   useEffect(() => { if (transcript) autoTranslate(ep); }, [transcript, mode]);
@@ -784,6 +770,18 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
           <span>{t("复制全文 Markdown")}</span>
           <small>{t("一键复制到剪贴板")}</small>
         </button>
+        {IS_IOS && (
+          <button onClick={async () => {
+            setSheet(null);
+            try {
+              await exportEpisodePdf(ep);
+            } catch (err) { useStore.getState().notify(t("导出 PDF 失败：{error}", { error: errorText(err) })); }
+          }}>
+            <FileText size={18} />
+            <span>{t("导出完整 PDF")}</span>
+            <small>{t("包含导读、精读、金句、章节与双语文稿的 A4 排版 PDF")}</small>
+          </button>
+        )}
       </MobileSheet>}
       {sheet === "export" && <MobileSheet title={t("导出字幕")} onClose={() => setSheet(null)}>
         {([
@@ -803,6 +801,19 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
             <small>{desc}</small>
           </button>
         ))}
+        {IS_IOS && (
+          <button onClick={async () => {
+            setSheet(null);
+            try {
+              const ok = await exportSubtitlePdf(ep);
+              if (!ok) useStore.getState().notify(t("还没有可导出的字幕"));
+            } catch (err) { useStore.getState().notify(t("导出 PDF 失败：{error}", { error: errorText(err) })); }
+          }}>
+            <FileText size={18} />
+            <span>PDF</span>
+            <small>{t("文稿按段落排版导出为 A4 PDF，适合阅读、批注与打印")}</small>
+          </button>
+        )}
       </MobileSheet>}
       {sheet === "media" && <MobileSheet title={t("播放方式")} onClose={() => setSheet(null)}>
         {mediaOptions.map(({ id, title, glyph, selected }) => <button key={id} aria-pressed={selected} onClick={() => {
@@ -834,11 +845,6 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
                   <ListOrdered size={12} aria-hidden /><span>{aiChapErr ? t("重试 AI 分章") : t("AI 生成章节")}</span>
                 </button>
               )}
-              {epShow?.kind === "qiaomu" && !hasDeep && (
-                <span className="ep-deep-pending" title={t("已同步官方最新音频，乔木精读上线后会自动补齐")}>
-                  <BookOpen size={11} /> {t("精读生成中")}
-                </span>
-              )}
             </p>
           </div>
         </div>
@@ -847,7 +853,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
           <button className="video-slot video-preview" onClick={startPlayback} aria-label={t("播放这一集")}>
             <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" /><BrandGlyph name="play" size={28} />
           </button>
-        ) : audioCaptions && !!transcript && (
+        ) : audioCaptions && hasCueTrack && (
           <div className="audio-sub mobile-caption" ref={caption}><AudioSubtitles ep={ep} /></div>
         )}
         {!ep.audioUrl && !ep.videoId && !saved ? <p className="muted small">{t("这集没有音频地址")}</p> : isCurrent ? <div className="controls-slot"><Controls trailing={queueControl} chapters={chapters} /></div> : (

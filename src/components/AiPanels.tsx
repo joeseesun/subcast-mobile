@@ -1,13 +1,16 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, AudioLines, ChevronRight, FileText, Loader2, MessagesSquare, PenLine, RefreshCw, Settings2, Square, SquarePen, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, AudioLines, Check, ChevronRight, Copy, Loader2, MessagesSquare, PenLine, RefreshCw, Settings2, Square, SquarePen, Zap } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
 import { askEpisode, summaryPrompt, writeArticle } from "../lib/ai";
 import { buildAiTranscript, formatEpisodeContextBlock, resolveEpisodeAiContext, type EpisodeAiContext } from "../lib/episodeContext";
-import { parseClock } from "../lib/format";
+import { date, duration, parseClock } from "../lib/format";
 import { t, tk, useLang } from "../lib/i18n";
 import { markdownToHtml } from "../lib/markdownHtml";
+import { cleanArticleHtmlForPrint, markdownToPrintHtml, savePdfDocument } from "../lib/exportPdf";
+import { showName } from "../lib/picks";
+import { shareText } from "../lib/share";
 import { useReadAlong } from "../lib/readAlong";
 import { hasActiveSelection } from "../lib/selection";
 import { markSentences } from "../lib/sentences";
@@ -20,9 +23,9 @@ import { providerFor, useStore } from "../store";
 import { Markdown } from "./Markdown";
 import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
 import { ReadAloud } from "./ReadAloud";
-import { ExportArticlePDF } from "./ExportArticlePDF";
+import { ArticleMoreMenu } from "./ArticleMoreMenu";
 import { ReadPrefsButton } from "./ReadPrefs";
-import { AnswerActions, HistoryMenu, QuestionActions, type ArchivedChat } from "./ChatActions";
+import { AnswerActions, HistoryMenu, QuestionActions, exportChat, type ArchivedChat } from "./ChatActions";
 import { AiConnectCard, NeedTranscriptCard } from "./AiEmptyGuide";
 import { PageArt } from "./Illustrations";
 import { MobileSheet } from "./MobileSheet";
@@ -139,9 +142,23 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [archive, setArchive] = useState<ArchivedChat[]>([]);
   const [atBottom, setAtBottom] = useState(true);
+  const [copiedChat, setCopiedChat] = useState(false);
+  const copyChatTimer = useRef<number | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
 
   const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => () => { if (copyChatTimer.current != null) window.clearTimeout(copyChatTimer.current); }, []);
+  useEffect(() => { setCopiedChat(false); }, [ep.id]);
+  const copyChat = () => {
+    if (!messages.length) return;
+    selectionFeedback();
+    void navigator.clipboard.writeText(exportChat(messages, ep)).then(() => {
+      setCopiedChat(true);
+      if (copyChatTimer.current != null) window.clearTimeout(copyChatTimer.current);
+      copyChatTimer.current = window.setTimeout(() => setCopiedChat(false), 1400);
+      useStore.getState().notify(t("已复制对话"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  };
   // Quick questions, most used first. Featured 4 show on empty state; contextual follow-ups appear below the latest answer.
   const [promptSheet, setPromptSheet] = useState(false);
   const prompts = byUse(quickPrompts(settings).filter((p) => p.enabled));
@@ -319,6 +336,11 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
               <div className="chat-capsule-tools">
                 <ModelPicker disabled={connected === false} />
                 <button type="button" className="capsule-icon-btn" aria-label={t("快捷提问")} disabled={blocked || streaming != null} onClick={() => setPromptSheet(true)}><Zap size={16} /></button>
+                {messages.length > 0 && streaming == null && (
+                  <button type="button" className="capsule-icon-btn" aria-label={t("复制当前对话")} title={copiedChat ? t("已复制") : t("复制当前对话")} onClick={copyChat}>
+                    {copiedChat ? <Check size={16} className="copy-check-svg" /> : <Copy size={16} />}
+                  </button>
+                )}
                 <HistoryMenu archive={archive} ep={ep} current={messages} onRestore={restore} onDelete={(id) => saveArchive(archive.filter((x) => x.id !== id))} />
                 {messages.length > 0 && streaming == null && (
                   <button type="button" className="capsule-icon-btn" aria-label={t("新对话")} title={t("开始新对话，当前对话存进历史")} onClick={newChat}><SquarePen size={16} /></button>
@@ -354,8 +376,19 @@ const useGuides = create<Record<string, GuideJob>>(() => ({}));
 const guideAborts = new Map<string, AbortController>();
 const putGuide = (id: string, p: Partial<GuideJob>) => useGuides.setState((s) => ({ [id]: { ...(s[id] ?? { streaming: null, error: null, needsSetup: false }), ...p } }));
 
+const TC_HINT = /[這為們會時說對學機產經實現點從進過還邊開關體業動問題應該與並將讓給]/g; // i18n-ignore
+const SC_HINT = /[这为们会时说对学机产经实现点从进过还边开关体业动问题应该与并将让给]/g; // i18n-ignore
+
+function cachedMatchesLang(v: string | null, from: string | null, savedLang: string | null, uiLang: string): boolean {
+  if (!v) return false;
+  if (from !== "shared") return true;
+  if (savedLang) return savedLang === uiLang;
+  const tc = v.match(TC_HINT)?.length ?? 0;
+  const sc = v.match(SC_HINT)?.length ?? 0;
+  return !((uiLang === "zh-CN" && tc >= 5 && tc >= sc * 2) || (uiLang === "zh-TW" && sc >= 5 && sc >= tc * 2));
+}
+
 export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
-  const documentContent = useRef<HTMLDivElement>(null);
   const { transcript, hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
@@ -376,16 +409,7 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         api.getBlob(ep.id, "summary-lang"),
       ]);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
-      const TC_HINT = /[這為們會時說對學機產經實現點從進過還邊開關體業動問題應該與並將讓給]/g; // i18n-ignore
-      const SC_HINT = /[这为们会时说对学机产经实现点从进过还边开关体业动问题应该与并将让给]/g; // i18n-ignore
-      const legacyWrongScript = (() => {
-        if (savedLang || from !== "shared" || !v) return false;
-        const tc = v.match(TC_HINT)?.length ?? 0;
-        const sc = v.match(SC_HINT)?.length ?? 0;
-        return (uiLang === "zh-CN" && tc >= 5 && tc >= sc * 2) || (uiLang === "zh-TW" && sc >= 5 && sc >= tc * 2);
-      })();
-      const langMatches = savedLang ? savedLang === uiLang : !legacyWrongScript;
-      if (v && (from !== "shared" || langMatches)) {
+      if (v && cachedMatchesLang(v, from, savedLang, uiLang)) {
         putGuide(ep.id, { summary: v, shared: from === "shared" });
         return;
       }
@@ -455,17 +479,32 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       </div>
     );
   }
+  const showLabel = ep.showTitle && ep.showId !== "single" ? showName(ep.showTitle) : "";
+  const sourceUrl = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}` : (ep.link || "");
   return (
     <div className={`summary ${streaming != null ? "is-streaming" : ""}`}>
       {streaming == null && (
         <div className="deep-head summary-head">
-          <span className="deep-badge"><FileText size={13} /><span className="deep-badge-text">{t("AI 导读")}</span></span>
-          <span className="spacer" />
           <ReadAloud text={() => plainText(text)} />
-          <ExportArticlePDF title={`${ep.title} · ${t("导读")}`} content={() => documentContent.current?.innerHTML ?? ""} compact />
+          <span className="spacer" />
+          <ArticleMoreMenu
+            title={t("AI 导读")}
+            copy={{ text, ep }}
+            onExportPdf={async () => {
+              await savePdfDocument({
+                title: ep.title,
+                meta: [showLabel, t("AI 导读"), ep.published ? date(ep.published) : "", ep.duration ? duration(ep.duration) : ""].filter(Boolean),
+                sourceUrl,
+                bodyHtml: markdownToPrintHtml(text.trim()),
+              });
+            }}
+            onExportMd={() => shareText(text, `${ep.title.slice(0, 40)}-${t("导读")}.md`)}
+            onRewrite={run}
+            rewriteLabel={t("重新生成")}
+          />
         </div>
       )}
-      <Markdown text={text} onSeek={seek} ref={documentContent} />
+      <Markdown text={text} onSeek={seek} />
       {streaming != null ? (
         <div className="stream-stop-row">
           <span className="muted small"><Loader2 size={13} className="spin" /> {t("正在生成…")}</span>
@@ -491,20 +530,37 @@ const putArticle = (id: string, p: Partial<GuideJob>) => useArticles.setState((s
  *  乔木写作 style, kept with the episode. Section headings carry the time they start, so they play from there. */
 export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
   const articleRef = useRef<HTMLElement>(null);
-  const { hasContent, provider, buildContext, check } = useReady(ep);
+  const { transcript, hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
   const job = useArticles((s) => s[ep.id]);
   const article = job?.summary ?? null;
   const streaming = job?.streaming ?? null;
   const error = job?.error ?? null;
+  const checking = !!job?.checking;
+  const uiLang = useLang((s) => s.lang);
   const owner = `article:${ep.id}`;
   const reading = useReadAlongPage(owner, articleRef);
   const readingHere = useReadAlong((s) => s.owner === owner);
   useEffect(() => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
-    void api.getBlob(ep.id, "article").then((v) => { if (v && useArticles.getState()[ep.id]?.streaming == null) putArticle(ep.id, { summary: v }); });
-  }, [ep.id]);
+    void (async () => {
+      const [v, from, savedLang] = await Promise.all([
+        api.getBlob(ep.id, "article"),
+        api.getBlob(ep.id, "article-from"),
+        api.getBlob(ep.id, "article-lang"),
+      ]);
+      if (useArticles.getState()[ep.id]?.streaming != null) return;
+      if (v && cachedMatchesLang(v, from, savedLang, uiLang)) {
+        putArticle(ep.id, { summary: v, shared: from === "shared" });
+        return;
+      }
+      putArticle(ep.id, { summary: null, checking: true });
+      const hit = await api.sharedArticle(ep.id, uiLang).catch(() => null);
+      if (useArticles.getState()[ep.id]?.streaming != null) return;
+      putArticle(ep.id, { checking: false, ...(hit ? { summary: hit, shared: true } : {}) });
+    })();
+  }, [ep.id, transcript, uiLang]);
   const run = async () => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
     putArticle(ep.id, { error: null, needsSetup: false });
@@ -517,8 +573,10 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       const text = await writeArticle({ provider: provider!, title: ep.title, show: ctx.show, transcript: ctx.text, contextBlock: ctx.contextBlock, onDelta: (d) => putArticle(ep.id, { streaming: d }), signal: ctl.signal });
       const out = text.trim() ? text : (useArticles.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
-      putArticle(ep.id, { summary: out });
+      putArticle(ep.id, { summary: out, shared: false });
       await api.setBlob(ep.id, "article", out);
+      void api.setBlob(ep.id, "article-lang", uiLang);
+      void api.shareArticle(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (ctl.signal.aborted) {
         const partial = useArticles.getState()[ep.id]?.streaming?.trim();
@@ -545,7 +603,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
     () => (renderedHtml ? markSentences(renderedHtml) : { html: "", sentences: [] }),
     [renderedHtml],
   );
-  if (!text && !hasContent) return <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="article" connected={connected} onSubtitles={onSubtitles} /></div>;
+  if (!text && !checking && !hasContent) return <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="article" connected={connected} onSubtitles={onSubtitles} /></div>;
   if (!text && connected === false) return <div className="ai-guide-wrap"><AiConnectCard feature="article" /></div>;
   if (!text && streaming != null) return (
     <div className="panel-empty guide-wait" role="status">
@@ -555,6 +613,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       <button className="btn sm" onClick={stop}><Square size={12} fill="currentColor" /> {t("停止生成")}</button>
     </div>
   );
+  if (!text && checking) return <div className="panel-empty" role="status"><PageArt /><p className="muted"><Loader2 size={14} className="spin" /> {t("正在查找别人分享的精读…")}</p></div>;
   if (!text) return (
     <div className="panel-empty article-offer">
       <PageArt />
@@ -577,15 +636,32 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       }
     }
   };
+  const showLabel = ep.showTitle && ep.showId !== "single" ? showName(ep.showTitle) : "";
+  const sourceUrl = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}` : (ep.link || "");
   return (
     <div className={`deep-read summary ai-article ${streaming != null ? "is-streaming" : ""}`}>
-      <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
-        <span className="deep-badge ai"><PenLine size={13} /><span className="deep-badge-text">{t("AI 精读")}</span></span>
-        <span className="spacer" />
-        {streaming == null && <ReadAlongControls owner={owner} sentences={marked.sentences} />}
-        <ReadPrefsButton />
-        {streaming == null && <ExportArticlePDF title={title || `${ep.title} · ${t("精读")}`} content={() => renderedHtml} compact />}
-      </div>
+      {streaming == null && (
+        <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
+          <ReadAlongControls owner={owner} sentences={marked.sentences} />
+          <span className="spacer" />
+          <ReadPrefsButton />
+          <ArticleMoreMenu
+            title={t("AI 精读")}
+            copy={text ? { text, ep } : undefined}
+            onExportPdf={async () => {
+              await savePdfDocument({
+                title: title || ep.title,
+                meta: [showLabel, t("AI 精读"), ep.published ? date(ep.published) : "", ep.duration ? duration(ep.duration) : ""].filter(Boolean),
+                sourceUrl,
+                bodyHtml: cleanArticleHtmlForPrint(renderedHtml),
+              });
+            }}
+            onExportMd={() => shareText(text, `${ep.title.slice(0, 40)}-${t("精读")}.md`)}
+            onRewrite={run}
+            rewriteLabel={t("重写")}
+          />
+        </div>
+      )}
       {title && <h1 className="article-title">{title}</h1>}
       {streaming == null ? (
         <article
@@ -605,7 +681,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         </div>
       ) : (
         <div className="summary-foot">
-          <span className="muted small">{t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: provider?.model ?? "AI" })}</span>
+          <span className="muted small">{job?.shared ? t("来自共享精读，没有花你的额度") : t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: provider?.model ?? "AI" })}</span>
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重写")}</button>
         </div>
       )}

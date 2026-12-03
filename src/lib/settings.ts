@@ -34,6 +34,12 @@ export interface Settings {
   autoTranslate: boolean;
   /** fast: one pass. best: a second pass that makes each line read naturally (about twice the model cost). */
   translateQuality: "fast" | "best";
+  /** Background scene-level refine after fast translation catches up. */
+  refine?: boolean;
+  refineConcurrency?: number;
+  refineThinking?: "off" | "auto" | "high";
+  refineModel?: string;
+  reviewModel?: string;
   /** Give recognition and translation the episode's title and show notes (names and terms come out right). */
   useShowNotes: boolean;
   /** The listener picked the models themselves: local agents are never switched in automatically after that. */
@@ -55,6 +61,8 @@ export interface Settings {
   readSize?: number;
   readLeading?: "tight" | "normal" | "loose";
   readPaper?: "plain" | "paper";
+  /** Show or hide inline prose timestamps in DeepRead, Guide, and AI Q&A. */
+  readStamps?: "show" | "hide";
   audioCaptions?: boolean;
   audioNextLine?: boolean;
   skipBack?: number;
@@ -66,7 +74,7 @@ export interface Settings {
   autoNext?: boolean;
   /** Prefer audio for newly loaded episodes, without changing manual choices for the current episode. */
   audioOnlyByDefault: boolean;
-  /** Transcript-aware silence trimming & vocal boost during playback, plus auto-cleaning cached audio on finish. */
+  /** Vocal boost & loudness leveling during playback, plus auto-cleaning cached audio on finish. */
   voiceBoost?: boolean;
   autoCacheClean?: boolean;
   shortcuts?: Partial<Record<import("./shortcuts").ActionId, string[]>>;
@@ -263,6 +271,7 @@ export const DEFAULTS: Settings = {
   quickPrompts: null,
   uiLang: "auto",
   theme: "auto",
+  readStamps: "show",
   autoUpdate: true,
   homeBannerHidden: false,
   shareTranscripts: !STORE,

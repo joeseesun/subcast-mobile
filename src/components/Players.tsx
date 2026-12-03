@@ -1,5 +1,5 @@
 import { useShallow } from "zustand/react/shallow";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ALargeSmall, Check, Loader2, Maximize2, Minimize2, Play } from "lucide-react";
@@ -9,6 +9,7 @@ import { BrandGlyph } from "./BrandGlyph";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, type Episode } from "../lib/api";
+import { audioRoute, plog } from "../lib/playbackLog";
 import { selectionFeedback } from "../lib/feedback";
 import { clock } from "../lib/format";
 import { loadYouTube } from "../lib/youtube";
@@ -103,9 +104,11 @@ export function noteListening(ep: Episode, playing: boolean) {
 const introSkipped = new Set<string>();
 const outroTriggered = new Set<string>();
 
-function track(ep: Episode, time: number, length?: number) {
+function track(ep: Episode, time: number, length?: number, owner?: PlayerHandle | null) {
+  if (!Number.isFinite(time) || time < 0) return;
   const s = useStore.getState();
   if (s.current?.id !== ep.id) return;
+  if (owner !== undefined && s.player !== owner) return;
   noteListening(ep, s.playing);
   s.set({ time, ...(length ? { length } : {}) });
   notePlaybackProgress(ep, time, length);
@@ -256,9 +259,16 @@ function EpisodeAudio({ audio }: { audio: Episode }) {
   const asked = useRef(false);
   useEffect(() => { setStage(0); }, [audio.audioUrl, key]);
   const route = routes[stage] as AudioRoute | undefined;
-  useEffect(() => { if (import.meta.env.DEV) console.log(`[audio-route] ${audio.id} ${route ?? "failed"} @${Math.round(performance.now())}`); }, [route]);
+  useEffect(() => { plog.start("audio", audio.id, audio.title); }, [audio.id, audio.title]);
+  useEffect(() => {
+    if (route) plog.route("audio", audio.id, route);
+    if (import.meta.env.DEV) console.log(`[audio-route] ${audio.id} ${route ?? "failed"} @${Math.round(performance.now())}`);
+  }, [audio.id, route]);
   const advance = (from: number, reason = "") => {
-    if (reason) why.current = reason;
+    if (reason) {
+      why.current = reason;
+      plog.error("audio", audio.id, reason);
+    }
     const s = useStore.getState();
     if (s.current?.id === audio.id && (s.playing || s.loadingSince || s.playWhenReady === audio.id)) asked.current = true;
     if (asked.current) s.set({ playWhenReady: audio.id });
@@ -282,7 +292,10 @@ function EpisodeAudio({ audio }: { audio: Episode }) {
     return () => { on = false; };
   }, [relayed, audio.audioUrl]);
 
-  if (!route) return <AudioFailed ep={audio} asked={asked.current} reason={why.current} onRetry={() => { why.current = ""; asked.current = true; setRelay(null); setStage(0); }} />;
+  if (!route) {
+    plog.fail("audio", audio.id, why.current || "all-routes-failed");
+    return <AudioFailed ep={audio} asked={asked.current} reason={why.current} onRetry={() => { why.current = ""; asked.current = true; setRelay(null); setStage(0); }} />;
+  }
   if (route === "system-local" || route === "system" || route === "system-relay") {
     const localUrl = saved ? (saved.startsWith("file://") ? saved : encodeURI(`file://${saved}`)) : null;
     const src = route === "system-local" ? localUrl : route === "system" ? audio.audioUrl! : relay;
@@ -369,7 +382,7 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
   const [command, setCommand] = useState<NativeCommand | null>(null);
   useEffect(() => {
     const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
-    let active = true, failed = false, muted = false, requested = false, played = false;
+    let active = true, failed = false, muted = false, requested = false, played = false, registered = false;
     let lastPosition = 0;
     let revision = 0;
     let pending = Promise.resolve<unknown>(undefined);
@@ -405,6 +418,7 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
     const listener = addPluginListener<MediaStatus>("mobile", "podcast", (status) => {
       const s = useStore.getState();
       if (!active || failed || status.session !== session || s.current?.id !== ep.id || !!s.current.videoId !== video) return;
+      if (registered && s.player !== handle) return;
       if (status.event === "failed") { fallback("source"); return; }
       if (!["interrupted", "resumed", "ended", "remote"].includes(status.event) && status.revision < revision) return;
       if (status.event === "interrupted" || (s.playing && !status.playing)) flushProgress(ep, status.time, true, true);
@@ -413,7 +427,7 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
       s.set({ playing: status.playing, bufferedUntil: status.buffer });
       requested = status.playing || status.waiting;
       waiting(status.waiting);
-      track(ep, status.time, status.duration);
+      track(ep, status.time, status.duration, registered ? handle : undefined);
       if (status.event === "ended") {
         const finalSec = status.duration || status.time;
         flushProgress(ep, finalSec, true, true);
@@ -429,6 +443,7 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
       const s = useStore.getState();
       await send("prepare", { episodeId: ep.id, url: src, value: s.time, rate: s.settings.playbackRate, video });
       if (active && !failed) {
+        registered = true;
         useStore.setState({ player: handle });
         setCommand(() => send);
       }
@@ -514,12 +529,25 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
   const rate = useStore((s) => s.settings.playbackRate);
   const voiceBoost = useStore((s) => !!s.settings.voiceBoost);
   const ref = useRef<HTMLAudioElement>(null);
+  const handleRef = useRef<PlayerHandle | null>(null);
+  const carryRef = useRef<number | null>(null);
   const saved = useOffline((s) => s.saved[audio.id]?.path);
   // A completed download takes over at the next pause. Also notice audio URLs hydrated after a queue starts.
   const pick = () => override ?? audioSrc(audio);
   const [src, setSrc] = useState(pick);
+  const playingAt = () => {
+    const el = ref.current;
+    return el && el.readyState > 0 ? el.currentTime : useStore.getState().time;
+  };
   useEffect(() => {
-    if (!ref.current || ref.current.paused) setSrc(pick());
+    const el = ref.current;
+    if (!el || el.paused) {
+      const next = pick();
+      if (next !== src) {
+        if (el && el.readyState > 0) carryRef.current = playingAt();
+        setSrc(next);
+      }
+    }
   }, [audio.audioUrl, saved, override]);
   // A remote address gets one quiet reload before the next route (servers drop the first request now and then).
   const retried = useRef(false);
@@ -528,8 +556,12 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
     const el = ref.current;
     if (!el) return;
     const handle = mediaHandle(el, audio.id);
+    handleRef.current = handle;
     useStore.getState().set({ player: handle });
-    return () => { if (useStore.getState().player === handle) useStore.getState().set({ player: null }); };
+    return () => {
+      if (handleRef.current === handle) handleRef.current = null;
+      if (useStore.getState().player === handle) useStore.getState().set({ player: null });
+    };
   }, [audio.id, !!src]);
 
   useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate, src]);
@@ -538,6 +570,7 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
     if (!el) return;
     if (voiceBoost || voiceChains.has(el)) applyVoiceBoost(el, voiceBoost);
   }, [voiceBoost, src]);
+  useEffect(() => { if (src) plog.route("audio", audio.id, audioRoute(src)); }, [audio.id, src]);
 
   if (!src) return null;
   return (
@@ -549,23 +582,36 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
         const el = e.currentTarget;
         el.playbackRate = rate;
         const s = useStore.getState();
-        const start = s.current?.id === audio.id ? s.time : audio.progress;
+        const start = carryRef.current ?? (s.current?.id === audio.id ? s.time : audio.progress);
+        carryRef.current = null;
         if (start > 0 && (!Number.isFinite(el.duration) || start < el.duration)) el.currentTime = start;
-        track(audio, el.currentTime, el.duration);
+        track(audio, el.currentTime, el.duration, handleRef.current);
       }}
       onProgress={(e) => syncBuffer(e.currentTarget, audio.id)}
       onSeeked={(e) => syncBuffer(e.currentTarget, audio.id)}
-      onTimeUpdate={(e) => track(audio, e.currentTarget.currentTime)}
-      onPlay={() => { useStore.getState().set({ playing: true }); if (ref.current && ref.current.readyState < 3) waiting(true); }}
-      onWaiting={() => waiting(true)}
-      onPlaying={() => waiting(false)}
+      onTimeUpdate={(e) => track(audio, e.currentTarget.currentTime, undefined, handleRef.current)}
+      onPlay={() => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
+        plog.wantPlay();
+        useStore.getState().set({ playing: true });
+        if (ref.current && ref.current.readyState < 3) waiting(true);
+      }}
+      onWaiting={() => { if (handleRef.current && useStore.getState().player === handleRef.current) { waiting(true); plog.step("audio", audio.id, "stall"); } }}
+      onPlaying={() => { if (handleRef.current && useStore.getState().player === handleRef.current) { waiting(false); plog.sound("audio", audio.id); } }}
       onPause={(e) => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
         waiting(false);
         useStore.getState().set({ playing: false });
-        flushProgress(audio, e.currentTarget.currentTime, true, true);
-        setSrc(pick());
+        const at = e.currentTarget.currentTime;
+        flushProgress(audio, at, true, true);
+        const next = pick();
+        if (next !== src) {
+          carryRef.current = at;
+          setSrc(next);
+        }
       }}
       onEnded={(e) => {
+        if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
         const finalSec = e.currentTarget.duration || e.currentTarget.currentTime;
         flushProgress(audio, finalSec, true, true);
         markEnded(audio, finalSec);
@@ -575,6 +621,7 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
       onError={(e) => {
         const el = e.currentTarget, code = el.error?.code ?? 0;
         if (code === 1) return; // aborted: a new source is on its way
+        plog.error("audio", audio.id, `media:${code}`);
         if (!retried.current && code === 2 && /^https?:/i.test(src)) {
           retried.current = true;
           const at = el.currentTime;
@@ -617,7 +664,7 @@ function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: st
   useEffect(() => {
     const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
     sessionRef.current = session;
-    let active = true, failed = false, muted = false, requested = false, waitingSince = 0, played = false;
+    let active = true, failed = false, muted = false, requested = false, waitingSince = 0, played = false, registered = false;
     let lastPosition = useStore.getState().current?.id === ep.id ? useStore.getState().time : ep.progress;
     let revision = 0;
     let pending = Promise.resolve<unknown>(undefined);
@@ -661,6 +708,7 @@ function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: st
     const listener = addPluginListener<MediaStatus>("mobile", "podcast", (status) => {
       const s = useStore.getState();
       if (!active || failed || status.session !== session || s.current?.id !== ep.id || !s.current.videoId) return;
+      if (registered && s.player !== handle) return;
       if (status.event === "failed") { fail(t("暂时无法播放视频")); return; }
       if (status.event === "fullscreen-exit") {
         if (s.theater) toggleTheater(false);
@@ -678,7 +726,7 @@ function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: st
       requested = status.playing;
       waitingSince = status.waiting ? (waitingSince || Date.now()) : 0;
       waiting(status.waiting);
-      track(ep, status.time, status.duration || undefined);
+      track(ep, status.time, status.duration || undefined, registered ? handle : undefined);
       if (status.event === "ended") {
         const finalSec = status.duration || status.time;
         flushProgress(ep, finalSec, true, true);
@@ -708,6 +756,7 @@ function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: st
         cues: cues ?? [],
       });
       if (active && !failed) {
+        registered = true;
         useStore.setState({ player: handle });
         setPreparedSession(session);
       }
@@ -880,7 +929,7 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
   useEffect(() => { setHostIndex(0); }, [ep.id]);
 
   useEffect(() => {
-    let player: any, timer: number | undefined, disposed = false;
+    let player: any, timer: number | undefined, disposed = false, handle: PlayerHandle | null = null;
     let stalledAt = 0;
     let previousTime = -1;
     let wantBgResume = false;
@@ -961,9 +1010,7 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
               try { player.pauseVideo(); } catch { /* ignore */ }
               if (!wasPlaying) useStore.setState({ playing: false });
             };
-            useStore.getState().set({
-              length: player.getDuration?.() || ep.duration || 0,
-              player: {
+            handle = {
                 episodeId: ep.id,
                 seek: (t: number) => { clearBgState(); player.seekTo(t, true); useStore.setState({ time: t }); player.playVideo(); },
                 toggle: () => (useStore.getState().playing || playerState() === 1 ? pause() : play()),
@@ -1019,12 +1066,16 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
                     }, 1_800);
                   }, 700);
                 },
-              },
+            };
+            useStore.getState().set({
+              length: player.getDuration?.() || ep.duration || 0,
+              player: handle,
             });
             timer = window.setInterval(() => {
+              if (!handle || useStore.getState().player !== handle) return;
               const time = player.getCurrentTime?.();
               if (typeof time !== "number") return;
-              track(ep, time, player.getDuration?.());
+              track(ep, time, player.getDuration?.(), handle);
               const status = player.getPlayerState();
               const loading = useStore.getState().loadingSince;
               if ((status === 3 || ((status === -1 || status === 5) && loading)) && Math.abs(time - previousTime) < 0.1) {
@@ -1038,7 +1089,7 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
             }, 250);
           },
           onStateChange: (e: any) => {
-            if (disposed) return;
+            if (disposed || (handle && useStore.getState().player !== handle)) return;
             if (e.data === 2 && IS_ANDROID && wantBgResume && performance.now() < bgGraceUntil) {
               flushProgress(ep, player.getCurrentTime(), true, true);
               return;
@@ -1081,7 +1132,7 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
       try { if (player?.getCurrentTime?.() > 0) void api.setProgress(ep.id, player.getCurrentTime()); player?.destroy?.(); } catch { /* already gone */ }
       host.current?.replaceChildren();
       const s = useStore.getState();
-      if (s.current?.id === ep.id && s.current.videoId && s.player?.episodeId === ep.id) s.set({ player: null, playing: false });
+      if (handle ? s.player === handle : (s.current?.id === ep.id && s.current.videoId && s.player?.episodeId === ep.id)) s.set({ player: null, playing: false });
     };
   }, [ep.id, hostIndex]);
 
@@ -1115,6 +1166,7 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
     };
   }, [cueTrack]);
   const rate = useStore((s) => s.settings.playbackRate);
+  const handleRef = useRef<PlayerHandle | null>(null);
   const priming = useRef(false);
   const quietPause = useRef(false);
   const shouldPlay = useRef(false);
@@ -1287,6 +1339,7 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
         }, 500);
       },
     };
+    handleRef.current = handle;
     useStore.getState().set({ player: handle });
     // WebKit may ignore preload=auto on iPhone. Decode the first frame silently in the
     // selected element, then park it. A transport tap always takes over immediately.
@@ -1314,6 +1367,7 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
       el.pause();
       hls?.destroy?.();
       if (el.currentTime > 0) void api.setProgress(ep.id, el.currentTime);
+      if (handleRef.current === handle) handleRef.current = null;
       const s = useStore.getState();
       if (s.player === handle) s.set({ player: null, playing: false });
     };
@@ -1323,18 +1377,19 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
     <>
       <video ref={ref} className="video-native" playsInline controls={!IS_MAC} poster={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} preload="auto"
         onError={onFail}
-        onLoadedMetadata={(e) => { const el = e.currentTarget; el.playbackRate = rate; const start = useStore.getState().time; if (start > 0 && (!Number.isFinite(el.duration) || start < el.duration)) el.currentTime = start; track(ep, el.currentTime, el.duration); }}
+        onLoadedMetadata={(e) => { const el = e.currentTarget; el.playbackRate = rate; const start = useStore.getState().time; if (start > 0 && (!Number.isFinite(el.duration) || start < el.duration)) el.currentTime = start; track(ep, el.currentTime, el.duration, handleRef.current); }}
         onProgress={(e) => syncBuffer(e.currentTarget, ep.id)}
-        onSeeked={(e) => { syncBuffer(e.currentTarget, ep.id); if (!priming.current) track(ep, e.currentTarget.currentTime); }}
-        onTimeUpdate={(e) => { if (!priming.current && !quietPause.current) track(ep, e.currentTarget.currentTime); }}
+        onSeeked={(e) => { syncBuffer(e.currentTarget, ep.id); if (!priming.current) track(ep, e.currentTarget.currentTime, undefined, handleRef.current); }}
+        onTimeUpdate={(e) => { if (!priming.current && !quietPause.current) track(ep, e.currentTarget.currentTime, undefined, handleRef.current); }}
         onPlay={(e) => {
-          if (priming.current) return;
+          if (priming.current || !handleRef.current || useStore.getState().player !== handleRef.current) return;
           if ((e.currentTarget as IOSVideo).webkitDisplayingFullscreen) shouldPlay.current = true;
           quietPause.current = false;
           useStore.getState().set({ playing: true });
           if (e.currentTarget.readyState < 3) onStall(e.currentTarget);
         }}
         onPlaying={() => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
           clearStall();
           if (!priming.current && !quietPause.current && !ref.current?.paused) {
             wantBgResume.current = false;
@@ -1344,8 +1399,9 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
             waiting(false);
           }
         }}
-        onWaiting={(e) => onStall(e.currentTarget)}
+        onWaiting={(e) => { if (handleRef.current && useStore.getState().player === handleRef.current) onStall(e.currentTarget); }}
         onPause={(e) => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
           clearStall();
           const el = e.currentTarget as IOSVideo;
           if (priming.current || quietPause.current || !el.paused) return;
@@ -1383,6 +1439,7 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
           }
         }}
         onEnded={(e) => {
+          if (!handleRef.current || useStore.getState().player !== handleRef.current) return;
           shouldPlay.current = false;
           clearStall();
           clearRecovery();
@@ -1454,7 +1511,45 @@ export function Controls({ compact = false, leading, trailing, chapters }: { com
   const current = useStore((s) => s.current);
   const { time, length, bufferedUntil, playing, player, settings, loadingSince } = useStore(useShallow((s) => ({ time: s.time, length: s.length, bufferedUntil: s.bufferedUntil, playing: s.playing, player: s.player, settings: s.settings, loadingSince: s.loadingSince })));
   const [drag, setDrag] = useState<number | null>(null);
+  const dragRef = useRef<number | null>(null);
   const dragChapterIdx = useRef<number>(-1);
+  const scrubbingRef = useRef(false);
+  const seekInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    scrubbingRef.current = false;
+    dragChapterIdx.current = -1;
+    dragRef.current = null;
+    setDrag(null);
+  }, [current?.id]);
+
+  const finishScrub = useCallback((commit: boolean, input?: HTMLInputElement | null) => {
+    scrubbingRef.current = false;
+    dragChapterIdx.current = -1;
+    const prev = dragRef.current;
+    dragRef.current = null;
+    setDrag(null);
+    if (commit && prev !== null) {
+      const target = input && Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : prev;
+      player?.seek(target);
+    }
+  }, [player]);
+
+  useEffect(() => {
+    if (drag === null) return;
+    const onEnd = () => finishScrub(true, seekInputRef.current);
+    const onCancel = () => finishScrub(false);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("touchend", onEnd);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("touchcancel", onCancel);
+    return () => {
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("touchend", onEnd);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("touchcancel", onCancel);
+    };
+  }, [drag !== null, finishScrub]);
 
   const shown = drag ?? time;
   const pct = length ? Math.max(0, Math.min(100, (shown / length) * 100)) : 0;
@@ -1468,17 +1563,21 @@ export function Controls({ compact = false, leading, trailing, chapters }: { com
       .map((c) => (c.start / length) * 100);
   }, [chapters, length]);
   const onScrub = (val: number) => {
+    // On iOS WKWebView a tap fires onChange after pointerup; seek directly without leaving the bubble open.
+    if (!scrubbingRef.current) {
+      dragChapterIdx.current = -1;
+      dragRef.current = null;
+      setDrag(null);
+      player?.seek(val);
+      return;
+    }
     if (chapters?.length) {
       const idx = chapterAt(chapters, val);
       if (dragChapterIdx.current >= 0 && idx !== dragChapterIdx.current) selectionFeedback();
       dragChapterIdx.current = idx;
     }
+    dragRef.current = val;
     setDrag(val);
-  };
-  const commitSeek = (input: HTMLInputElement) => {
-    dragChapterIdx.current = -1;
-    player?.seek(input.valueAsNumber);
-    setDrag(null);
   };
   return (
     <div className={`controls ${compact ? "compact" : ""} ${drag !== null ? "is-scrubbing" : ""}`}>
@@ -1502,16 +1601,23 @@ export function Controls({ compact = false, leading, trailing, chapters }: { com
           </div>
         )}
         <input
+          ref={seekInputRef}
           className={`seek ${drag !== null ? "dragging" : ""}`}
           type="range"
           min={0}
           max={Math.max(length, 1)}
           step={1}
           value={Math.min(shown, length || shown)}
+          onPointerDown={() => { scrubbingRef.current = true; }}
+          onTouchStart={() => { scrubbingRef.current = true; }}
           onChange={(e) => onScrub(Number(e.target.value))}
-          onPointerUp={(e) => commitSeek(e.currentTarget)}
-          onPointerCancel={() => { dragChapterIdx.current = -1; setDrag(null); }}
-          onKeyUp={(e) => { if (drag !== null) commitSeek(e.currentTarget); }}
+          onPointerUp={(e) => finishScrub(true, e.currentTarget)}
+          onTouchEnd={(e) => finishScrub(true, e.currentTarget)}
+          onPointerCancel={() => finishScrub(false)}
+          onTouchCancel={() => finishScrub(false)}
+          onLostPointerCapture={(e) => finishScrub(true, e.currentTarget)}
+          onBlur={() => finishScrub(false)}
+          onKeyUp={(e) => { if (drag !== null) finishScrub(true, e.currentTarget); }}
           style={{ "--buffer": `${length ? Math.min(100, bufferedUntil / length * 100) : 0}%`, "--fill": `${pct}%` } as React.CSSProperties}
           aria-label={t("播放进度")}
         />

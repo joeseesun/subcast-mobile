@@ -80,6 +80,7 @@ export function ReadingSettings() {
       </SettingGroup>
       <SettingGroup title={t("AI 问答与导读")}>
         <SettingSelect label={t("字号")} value={settings.chatSize ?? "m"} options={[["m", t("标准")], ["l", t("大")]]} onChange={(chatSize) => save({ chatSize })} />
+        <SettingsSwitch label={t("显示正文中的时间戳")} value={(settings.readStamps ?? "show") !== "hide"} onChange={(v) => save({ readStamps: v ? "show" : "hide" })} />
       </SettingGroup>
       <SettingGroup title={t("播放增强")}>
         <SettingsSwitch label={t("人声清晰增强")} value={settings.voiceBoost === true} onChange={(voiceBoost) => save({ voiceBoost })} />
