@@ -60,6 +60,7 @@ const BUILTIN_PROVIDER_IDS: &[&str] = &[
     "qianfan",
     "hunyuan",
     "mimo",
+    "mimo-token-plan",
     "xai",
     "mistral",
     "groq",
@@ -90,6 +91,7 @@ const BUILTIN_TTS_ACCOUNTS: &[&str] = &[
     "tts.openai",
     "tts.siliconflow",
     "tts.mimo",
+    "tts.mimo-token-plan",
     "tts.deepseek",
 ];
 

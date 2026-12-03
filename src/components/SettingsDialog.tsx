@@ -26,6 +26,7 @@ import type { Settings, ThemeSetting } from "../lib/settings";
 
 import { ReadAloudSettings } from "./ReadAloud";
 import { SyncSettings } from "./SyncSettings";
+import { MIMO_PLAN_ID } from "../lib/mimo";
 import { UpdateGroup } from "./AppUpdate";
 
 /** One default model for translation and the guide; Q&A starts with it and can switch in the chat box. */
@@ -47,7 +48,7 @@ function ProviderEditor({ p, onChange }: { p: Provider; onChange: (p: Provider) 
   const [fetching, setFetching] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   useEffect(() => {
-    setKey(""); setLive(null); setAdvanced(!p.needsKey);
+    setKey(""); setLive(null); setAdvanced(!p.needsKey || p.id === MIMO_PLAN_ID);
     const refresh = () => api.hasApiKey(p.id).then(setHasKey).catch(() => setHasKey(false));
     void refresh();
     window.addEventListener("subcast-keys-changed", refresh);
@@ -91,8 +92,8 @@ function ProviderEditor({ p, onChange }: { p: Provider; onChange: (p: Provider) 
       </div>
       {advanced && (
         <SettingGroup>
-          <SettingSelect label={t("接口类型")} value={p.protocol} options={[["openai", t("OpenAI 兼容")], ["anthropic", "Anthropic"]]}
-            onChange={(protocol) => onChange({ ...p, protocol })} />
+          {p.id !== MIMO_PLAN_ID && <SettingSelect label={t("接口类型")} value={p.protocol} options={[["openai", t("OpenAI 兼容")], ["anthropic", "Anthropic"]]}
+            onChange={(protocol) => onChange({ ...p, protocol })} />}
           <SettingText label={t("接口地址")} type="url" value={p.baseUrl} onCommit={(baseUrl) => onChange({ ...p, baseUrl })} placeholder="https://…/v1" />
           <SettingText label={t("模型")} value={p.model} placeholder={t("模型名")} onCommit={(model) => onChange({ ...p, model })} />
           {models.length > 1 && <SettingSelect label={t("可选模型")} value={p.model} options={models.map((model) => [model, model] as const)} onChange={(model) => onChange({ ...p, model })} />}

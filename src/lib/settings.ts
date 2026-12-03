@@ -1,6 +1,7 @@
 import { api, type CloudAsr, type Provider } from "./api";
 import { STORE } from "./edition";
 import { t, tk, type LangSetting } from "./i18n";
+import { MIMO_PLAN_BASE_URL, MIMO_PLAN_ID, MIMO_PLAN_KEY_URL, MIMO_PLAN_NAME } from "./mimo";
 
 export type ThemeSetting = "auto" | "light" | "dark";
 
@@ -81,7 +82,7 @@ export interface Settings {
   ttsEngine: string;
   /** What the listener changed per voice service: voice, model, address. */
   ttsServices: Record<string, { voice?: string; model?: string; baseUrl?: string; resource?: string }>;
-  /** Reading speed for 朗读 (0.8–1.5). */
+  /** Reading speed for 朗读 (0.8–3). */
   ttsRate: number;
   /** Legacy Doubao fields, carried into ttsServices.doubao. */
   ttsVoice: string;
@@ -160,6 +161,7 @@ export const PRESETS: Provider[] = [
   o("qianfan", tk("百度千帆"), "provider", "https://qianfan.baidubce.com/v2", "https://console.bce.baidu.com/iam/#/iam/apikey/list"),
   o("hunyuan", tk("腾讯混元"), "provider", "https://api.hunyuan.cloud.tencent.com/v1", "https://console.cloud.tencent.com/hunyuan/api-key"),
   o("mimo", tk("小米 MiMo"), "provider", "https://api.xiaomimimo.com/v1", "https://platform.xiaomimimo.com/"),
+  o(MIMO_PLAN_ID, MIMO_PLAN_NAME, "provider", MIMO_PLAN_BASE_URL, MIMO_PLAN_KEY_URL, ["mimo-v2.6-flash", "mimo-v2.6-pro"]),
   o("xai", "xAI", "provider", "https://api.x.ai/v1", "https://console.x.ai", ["grok-4.5", "grok-4.3"]),
   o("mistral", "Mistral", "provider", "https://api.mistral.ai/v1", "https://console.mistral.ai/api-keys"),
   o("groq", "Groq", "provider", "https://api.groq.com/openai/v1", "https://console.groq.com/keys"),

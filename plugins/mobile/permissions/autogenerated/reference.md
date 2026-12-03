@@ -5,6 +5,8 @@ Share sheet and now-playing controls
 #### This default permission set includes the following:
 
 - `allow-share`
+- `allow-export-pdf`
+- `allow-render-speech`
 - `allow-now-playing`
 - `allow-clear-now-playing`
 - `allow-insets`
@@ -107,6 +109,32 @@ Enables the detect_clipboard_url command without any pre-configured scope.
 <td>
 
 Denies the detect_clipboard_url command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-export-pdf`
+
+</td>
+<td>
+
+Enables the export_pdf command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-export-pdf`
+
+</td>
+<td>
+
+Denies the export_pdf command without any pre-configured scope.
 
 </td>
 </tr>
@@ -367,6 +395,32 @@ Enables the remove_listener command without any pre-configured scope.
 <td>
 
 Denies the remove_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-render-speech`
+
+</td>
+<td>
+
+Enables the render_speech command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-render-speech`
+
+</td>
+<td>
+
+Denies the render_speech command without any pre-configured scope.
 
 </td>
 </tr>

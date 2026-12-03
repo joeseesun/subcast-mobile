@@ -37,6 +37,17 @@ struct ShareArgs: Decodable {
   let title: String?
 }
 
+struct ExportPDFArgs: Decodable {
+  let title: String
+  let html: String
+}
+
+struct RenderSpeechArgs: Decodable {
+  let text: String
+  let voice: String?
+  let language: String
+}
+
 struct NowPlayingArgs: Decodable {
   let episodeId: String?
   let title: String
@@ -62,6 +73,8 @@ class MobilePlugin: Plugin {
   private var viewportObservers: [NSObjectProtocol] = []
   private weak var podcastWebView: WKWebView?
   private let editingHandler = EditingStateHandler()
+  private var articlePDF: ArticlePDF?
+  private var speechRenders: [UUID: SpeechRender] = [:]
 
   private static let canvasColor = UIColor { traits in
     traits.userInterfaceStyle == .dark
@@ -645,43 +658,82 @@ class MobilePlugin: Plugin {
     }
     if items.isEmpty { invoke.reject("nothing to share"); return }
     DispatchQueue.main.async {
-      guard let root = self.manager.viewController, root.viewIfLoaded?.window != nil else {
-        invoke.reject("no view")
+      self.presentShare(items: items, invoke: invoke)
+    }
+  }
+
+  @objc public func exportPdf(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(ExportPDFArgs.self)
+    DispatchQueue.main.async {
+      guard self.articlePDF == nil, let view = self.manager.viewController?.viewIfLoaded, view.window != nil else {
+        invoke.reject("PDF export unavailable")
         return
       }
-      var presenter = root
-      while let next = presenter.presentedViewController, !next.isBeingDismissed {
-        presenter = next
-      }
-      let host = UIViewController()
-      host.view.backgroundColor = .clear
-      host.modalPresentationStyle = .overFullScreen
-      let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
-      if UIDevice.current.userInterfaceIdiom == .pad {
-        if let pop = sheet.popoverPresentationController {
-          pop.sourceView = host.view
-          pop.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY - 80, width: 1, height: 1)
-          pop.permittedArrowDirections = []
+      let article = ArticlePDF(title: args.title)
+      self.articlePDF = article
+      article.start(html: args.html, in: view) { result in
+        self.articlePDF = nil
+        switch result {
+        case .success(let file):
+          self.presentShare(items: [file], invoke: invoke) { ArticlePDF.clean(file.deletingLastPathComponent()) }
+        case .failure(let error):
+          invoke.reject(error.localizedDescription)
         }
-      } else {
-        #if compiler(>=6.4)
-        if #available(iOS 27.0, *) {
-          sheet.sheetPresentationController?.preferredPlacement = .center
-        }
-        #endif
-        if #available(iOS 15.0, *) {
-          sheet.sheetPresentationController?.sourceView = nil
-        }
-      }
-      sheet.completionWithItemsHandler = { _, _, _, _ in
-        host.dismiss(animated: false) {
-          invoke.resolve()
-        }
-      }
-      presenter.present(host, animated: false) {
-        host.present(sheet, animated: true)
       }
     }
+  }
+
+  @objc public func renderSpeech(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(RenderSpeechArgs.self)
+    DispatchQueue.main.async {
+      let id = UUID()
+      let render = SpeechRender()
+      self.speechRenders[id] = render
+      render.start(text: args.text, voice: args.voice, language: args.language) { result in
+        self.speechRenders.removeValue(forKey: id)
+        switch result {
+        case .success(let audio):
+          invoke.resolve(audio)
+        case .failure(let error):
+          invoke.reject(error.localizedDescription)
+        }
+      }
+    }
+  }
+
+  private func presentShare(items: [Any], invoke: Invoke, cleanup: (() -> Void)? = nil) {
+    guard let root = manager.viewController, root.viewIfLoaded?.window != nil else {
+      cleanup?()
+      invoke.reject("no view")
+      return
+    }
+    var presenter = root
+    while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
+    let host = UIViewController()
+    host.view.backgroundColor = .clear
+    host.modalPresentationStyle = .overFullScreen
+    let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+    if UIDevice.current.userInterfaceIdiom == .pad {
+      if let pop = sheet.popoverPresentationController {
+        pop.sourceView = host.view
+        pop.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY - 80, width: 1, height: 1)
+        pop.permittedArrowDirections = []
+      }
+    } else {
+      #if compiler(>=6.4)
+      if #available(iOS 27.0, *) {
+        sheet.sheetPresentationController?.preferredPlacement = .center
+      }
+      #endif
+      if #available(iOS 15.0, *) { sheet.sheetPresentationController?.sourceView = nil }
+    }
+    sheet.completionWithItemsHandler = { _, _, _, error in
+      host.dismiss(animated: false) {
+        cleanup?()
+        if let error = error { invoke.reject(error.localizedDescription) } else { invoke.resolve() }
+      }
+    }
+    presenter.present(host, animated: false) { host.present(sheet, animated: true) }
   }
 
   @objc public func savePhoto(_ invoke: Invoke) throws {

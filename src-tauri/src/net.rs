@@ -28,11 +28,18 @@ fn base() -> reqwest::ClientBuilder {
 }
 
 fn build(proxy: &str) -> Result<reqwest::Client> {
-    let mut b = base();
+    Ok(with_proxy(base(), proxy)?.build()?)
+}
+
+fn with_proxy(mut builder: reqwest::ClientBuilder, proxy: &str) -> Result<reqwest::ClientBuilder> {
     if !proxy.trim().is_empty() {
-        b = b.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|e| anyhow!("代理地址无效：{e}"))?);
+        builder = builder.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|e| anyhow!("代理地址无效：{e}"))?);
     }
-    Ok(b.build()?)
+    Ok(builder)
+}
+
+pub(crate) fn client_without_redirects() -> Result<reqwest::Client> {
+    Ok(with_proxy(base().redirect(reqwest::redirect::Policy::none()), &proxy())?.build()?)
 }
 
 pub fn set_proxy(proxy: &str) -> Result<()> {

@@ -47,6 +47,28 @@ async fn share<R: Runtime>(app: tauri::AppHandle<R>, text: Option<String>, path:
     run(&app, "share", ShareArgs { text, path, mime, title })
 }
 
+async fn run_ios<R: Runtime, T: serde::de::DeserializeOwned>(
+    app: &tauri::AppHandle<R>, method: &str, args: Value,
+) -> Result<T, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let handle = app.state::<Mobile<R>>().0.clone().ok_or("no native plugin")?;
+        handle.run_mobile_plugin_async(method, args).await.map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "ios"))]
+    { let _ = (app, method, args); Err("only on iOS".into()) }
+}
+
+#[tauri::command]
+async fn export_pdf<R: Runtime>(app: tauri::AppHandle<R>, title: String, html: String) -> Result<Value, String> {
+    run_ios(&app, "exportPdf", serde_json::json!({ "title": title, "html": html })).await
+}
+
+#[tauri::command]
+async fn render_speech<R: Runtime>(app: tauri::AppHandle<R>, text: String, voice: Option<String>, language: String) -> Result<String, String> {
+    run_ios(&app, "renderSpeech", serde_json::json!({ "text": text, "voice": voice, "language": language })).await
+}
+
 #[tauri::command]
 async fn now_playing<R: Runtime>(app: tauri::AppHandle<R>, info: NowPlaying) -> Result<(), String> { run(&app, "nowPlaying", info) }
 
@@ -419,7 +441,7 @@ async fn install_update<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Value, S
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("mobile")
-        .invoke_handler(tauri::generate_handler![share, now_playing, clear_now_playing, insets, selection_feedback, podcast_audio, update_glass_dock, present_settings_index, pick_text_file, save_photo, set_appearance, read_text_file, detect_clipboard_url, read_clipboard_text, take_pending_urls, check_update, install_update])
+        .invoke_handler(tauri::generate_handler![share, export_pdf, render_speech, now_playing, clear_now_playing, insets, selection_feedback, podcast_audio, update_glass_dock, present_settings_index, pick_text_file, save_photo, set_appearance, read_text_file, detect_clipboard_url, read_clipboard_text, take_pending_urls, check_update, install_update])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             let handle = Some(api.register_android_plugin("ai.qiaomu.subcast.mobileplugin", "MobilePlugin")?);

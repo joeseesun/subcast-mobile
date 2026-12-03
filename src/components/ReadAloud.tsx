@@ -11,6 +11,8 @@ import { keyAccount, SERVICES, serviceOf, systemVoices, type TtsService } from "
 import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
 import { KeyField, SettingGroup, SettingSelect, SettingsSwitch, SettingText } from "./SettingRows";
+import { MIMO_PLAN_BASE_URL, MIMO_PLAN_ID } from "../lib/mimo";
+import { TTS_RATES } from "../lib/speechRate";
 
 export function ReadAloud({ text, title }: { text: () => string; title?: string }) {
   const speaking = useStore((s) => s.speaking);
@@ -75,7 +77,12 @@ export function ReadAloudSettings() {
           <SettingText label={t("接口地址")} value={svc.baseUrl} onCommit={(baseUrl) => patch({ baseUrl })} placeholder="https://…/v1" />
           <SettingText label={t("模型")} value={svc.model} onCommit={(model) => patch({ model })} placeholder="tts-1" />
         </>}
-        <SettingSelect label={t("语速")} value={settings.ttsRate || 1} options={RATES.map((r) => [r, r === 1 ? t("正常") : `${r}×`] as const)}
+        {svc.id === MIMO_PLAN_ID && <SettingText label={t("接口地址")} type="url" value={svc.baseUrl}
+          onCommit={(baseUrl) => {
+            const { providers } = useStore.getState().settings;
+            void saveSettings({ providers: { ...providers, [MIMO_PLAN_ID]: { ...providers[MIMO_PLAN_ID], baseUrl: baseUrl || MIMO_PLAN_BASE_URL } } });
+          }} placeholder={MIMO_PLAN_BASE_URL} />}
+        <SettingSelect label={t("语速")} value={settings.ttsRate || 1} options={TTS_RATES.map((r) => [r, r === 1 ? t("正常") : `${r}×`] as const)}
           onChange={(ttsRate) => void saveSettings({ ttsRate })} />
         <button className="ios-setting-action" onClick={preview}>{speaking ? t("停止试听") : t("试听")}{speaking ? <Square size={14} fill="currentColor" /> : <Volume2 size={16} />}</button>
       </SettingGroup>
@@ -88,5 +95,3 @@ export function ReadAloudSettings() {
     </div>
   );
 }
-
-const RATES = [0.8, 1, 1.15, 1.25, 1.5];

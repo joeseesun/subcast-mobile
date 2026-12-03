@@ -294,10 +294,13 @@ async fn doubao_tts(req: &TtsRequest, text: &str, rate: f64) -> Result<Vec<u8>> 
 }
 
 async fn mimo_tts(req: &TtsRequest, text: &str, rate: f64) -> Result<Vec<u8>> {
-    let key = require_key(req)?;
-    let base = req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .unwrap_or("https://api.xiaomimimo.com/v1").trim_end_matches('/');
-    let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+    let is_plan = req.engine == llm::MIMO_PLAN_ID;
+    let base = req.base_url.as_deref().map(str::trim).filter(|base| !base.is_empty());
+    let (base, key) = if is_plan {
+        (llm::mimo_plan_base(base.unwrap_or("https://token-plan-cn.xiaomimimo.com/v1"))?, llm::mimo_plan_key()?)
+    } else {
+        (base.unwrap_or("https://api.xiaomimimo.com/v1").to_string(), require_key(req)?)
+    };
     let model = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("mimo-v2.5-tts");
     let voice = if req.voice.trim().is_empty() { "mimo_default" } else { req.voice.trim() };
     // Natural-language pace direction sent to MiMo (not user-facing UI text).
@@ -306,7 +309,8 @@ async fn mimo_tts(req: &TtsRequest, text: &str, rate: f64) -> Result<Vec<u8>> {
     } else {
         format!("语速调整为正常的 {rate:.2} 倍左右，保持清晰自然朗读。") // i18n-ignore
     };
-    let resp = net::client().post(&url)
+    let client = if is_plan { net::client_without_redirects()? } else { net::client() };
+    let resp = client.post(llm::openai_url(&base))
         .header("api-key", &key)
         .json(&json!({
             "model": model,

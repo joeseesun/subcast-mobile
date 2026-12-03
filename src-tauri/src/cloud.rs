@@ -218,15 +218,22 @@ pub async fn tts(voice: &str, resource: &str, text: &str) -> Result<Vec<u8>> {
 
 /// The model ids a provider offers, for the model picker.
 pub async fn list_models(p: &crate::llm::Provider) -> Result<Vec<String>> {
-    let key = crate::llm::get_key(&p.id).unwrap_or_default();
-    let base = p.base_url.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/messages").to_string();
-    let req = if p.protocol == "anthropic" {
+    use crate::llm;
+    let is_mimo_plan = p.id == llm::MIMO_PLAN_ID;
+    let (base, key) = if is_mimo_plan {
+        (llm::mimo_plan_base(&p.base_url)?, llm::mimo_plan_key()?)
+    } else {
+        (p.base_url.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/messages").to_string(),
+         llm::get_key(&p.id).unwrap_or_default())
+    };
+    let req = if p.protocol == "anthropic" && !is_mimo_plan {
         let b = if base.is_empty() { "https://api.anthropic.com".to_string() } else { base };
         let b = if b.ends_with("/v1") { b } else { format!("{b}/v1") };
         client().get(format!("{b}/models?limit=100")).header("x-api-key", &key).header("anthropic-version", "2023-06-01")
     } else {
-        let r = client().get(format!("{base}/models"));
-        if key.is_empty() { r } else { r.bearer_auth(&key) }
+        let client = if is_mimo_plan { net::client_without_redirects()? } else { client() };
+        let r = client.get(format!("{base}/models"));
+        if is_mimo_plan { r.header("api-key", &key) } else if key.is_empty() { r } else { r.bearer_auth(&key) }
     };
     let resp = req.timeout(std::time::Duration::from_secs(20)).send().await?;
     let status = resp.status();

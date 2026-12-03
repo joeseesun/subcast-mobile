@@ -5,7 +5,7 @@ import { speakSystem, synthesize, type Spoken } from "./voices";
 /** Reads text aloud with the chosen voice service (voices.ts), a sentence-aligned chunk (≤ 900 chars) at a time,
  *  prefetching the next; the phone's own voice speaks it directly. */
 let session = 0;
-let audio: HTMLAudioElement | null = null;
+let stopAudio: (() => void) | null = null;
 
 export function chunks(text: string, max = 900): string[] {
   const parts = text.replace(/\s+\n/g, "\n").split(/(?<=[。！？!?；;\n])/);
@@ -25,8 +25,8 @@ export const stopHooks = new Set<() => void>();
 export function stopSpeaking() {
   for (const hook of stopHooks) hook();
   session++;
-  audio?.pause();
-  audio = null;
+  stopAudio?.();
+  stopAudio = null;
   if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
   useStore.getState().set({ speaking: false });
 }
@@ -47,14 +47,22 @@ export async function speak(text: string, onError?: (m: string) => void) {
       if (spoken.kind === "system") { next = fetchPart(i + 1); await speakSystem(parts[i]); if (id !== session) return; continue; }
       next = fetchPart(i + 1);
       const el = new Audio(spoken.url);
-      el.playbackRate = spoken.playbackRate;
-      audio = el;
-      await new Promise<void>((resolve, reject) => { el.onended = () => resolve(); el.onerror = () => reject(new Error(t("音频播放失败"))); void el.play().catch(reject); });
+      el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
+      el.onloadedmetadata = () => { el.playbackRate = spoken.playbackRate; };
+      await new Promise<void>((resolve, reject) => {
+        stopAudio = () => { el.pause(); resolve(); };
+        el.onended = () => resolve();
+        el.onerror = () => reject(new Error(t("音频播放失败")));
+        void el.play().catch(reject);
+      });
       if (id !== session) return;
     }
   } catch (e) {
     if (id === session) onError?.(String((e as any)?.message ?? e));
   } finally {
-    if (id === session) useStore.getState().set({ speaking: false });
+    if (id === session) {
+      stopAudio = null;
+      useStore.getState().set({ speaking: false });
+    }
   }
 }

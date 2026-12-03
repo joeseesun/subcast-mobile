@@ -331,6 +331,18 @@
           "markdownDescription": "Denies the detect_clipboard_url command without any pre-configured scope."
         },
         {
+          "description": "Enables the export_pdf command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-pdf",
+          "markdownDescription": "Enables the export_pdf command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_pdf command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-pdf",
+          "markdownDescription": "Denies the export_pdf command without any pre-configured scope."
+        },
+        {
           "description": "Enables the insets command without any pre-configured scope.",
           "type": "string",
           "const": "allow-insets",
@@ -451,6 +463,18 @@
           "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
         },
         {
+          "description": "Enables the render_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-render-speech",
+          "markdownDescription": "Enables the render_speech command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the render_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-render-speech",
+          "markdownDescription": "Denies the render_speech command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_photo command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-photo",
@@ -523,10 +547,10 @@
           "markdownDescription": "Denies the update_glass_dock command without any pre-configured scope."
         },
         {
-          "description": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-set-appearance`\n- `allow-read-text-file`\n- `allow-detect-clipboard-url`\n- `allow-read-clipboard-text`\n- `allow-take-pending-urls`\n- `allow-check-update`\n- `allow-install-update`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "description": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-export-pdf`\n- `allow-render-speech`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-set-appearance`\n- `allow-read-text-file`\n- `allow-detect-clipboard-url`\n- `allow-read-clipboard-text`\n- `allow-take-pending-urls`\n- `allow-check-update`\n- `allow-install-update`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-set-appearance`\n- `allow-read-text-file`\n- `allow-detect-clipboard-url`\n- `allow-read-clipboard-text`\n- `allow-take-pending-urls`\n- `allow-check-update`\n- `allow-install-update`\n- `allow-register-listener`\n- `allow-remove-listener`"
+          "markdownDescription": "Share sheet and now-playing controls\n#### This default permission set includes:\n\n- `allow-share`\n- `allow-export-pdf`\n- `allow-render-speech`\n- `allow-now-playing`\n- `allow-clear-now-playing`\n- `allow-insets`\n- `allow-selection-feedback`\n- `allow-podcast-audio`\n- `allow-update-glass-dock`\n- `allow-present-settings-index`\n- `allow-pick-text-file`\n- `allow-save-photo`\n- `allow-set-appearance`\n- `allow-read-text-file`\n- `allow-detect-clipboard-url`\n- `allow-read-clipboard-text`\n- `allow-take-pending-urls`\n- `allow-check-update`\n- `allow-install-update`\n- `allow-register-listener`\n- `allow-remove-listener`"
         }
       ]
     }

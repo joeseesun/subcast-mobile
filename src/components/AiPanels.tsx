@@ -14,6 +14,7 @@ import { selectionFeedback } from "../lib/feedback";
 import { providerFor, useStore } from "../store";
 import { Markdown } from "./Markdown";
 import { ReadAloud } from "./ReadAloud";
+import { ExportArticlePDF } from "./ExportArticlePDF";
 import { ReadPrefsButton } from "./ReadPrefs";
 import { AnswerActions, HistoryMenu, QuestionActions, type ArchivedChat } from "./ChatActions";
 import { AiConnectCard, NeedTranscriptCard } from "./AiEmptyGuide";
@@ -348,6 +349,7 @@ const guideAborts = new Map<string, AbortController>();
 const putGuide = (id: string, p: Partial<GuideJob>) => useGuides.setState((s) => ({ [id]: { ...(s[id] ?? { streaming: null, error: null, needsSetup: false }), ...p } }));
 
 export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
+  const documentContent = useRef<HTMLDivElement>(null);
   const { transcript, hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
@@ -449,7 +451,7 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   }
   return (
     <div className={`summary ${streaming != null ? "is-streaming" : ""}`}>
-      <Markdown text={text} onSeek={seek} />
+      <Markdown text={text} onSeek={seek} ref={documentContent} />
       {streaming != null ? (
         <div className="stream-stop-row">
           <span className="muted small"><Loader2 size={13} className="spin" /> {t("正在生成…")}</span>
@@ -459,6 +461,7 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         <div className="summary-foot">
           <span className="muted small">{job?.shared ? t("来自共享导读，没有花你的额度") : `${provider ? t(provider.name) : ""} · ${provider?.model ?? ""}`}</span>
           <ReadAloud text={() => plainText(text)} />
+          <ExportArticlePDF title={`${ep.title} · ${t("导读")}`} content={() => documentContent.current?.innerHTML ?? ""} />
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重新生成")}</button>
         </div>
       )}
@@ -475,6 +478,7 @@ const putArticle = (id: string, p: Partial<GuideJob>) => useArticles.setState((s
 /** For an episode without a 乔木精读 article: a readable Chinese article written from the full subtitles in the
  *  乔木写作 style, kept with the episode. Section headings carry the time they start, so they play from there. */
 export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
+  const documentContent = useRef<HTMLDivElement>(null);
   const { hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
@@ -540,7 +544,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
     <div className={`summary ai-article ${streaming != null ? "is-streaming" : ""}`}>
       <div className="article-head"><span className="deep-badge ai"><PenLine size={13} /> {t("AI 精读")}</span><ReadPrefsButton /></div>
       {title && <h1 className="article-title">{title}</h1>}
-      <Markdown text={title ? rest.join("\n") : text} onSeek={seek} />
+      <Markdown text={title ? rest.join("\n") : text} onSeek={seek} ref={documentContent} />
       {streaming != null ? (
         <div className="stream-stop-row">
           <span className="muted small"><Loader2 size={13} className="spin" /> {t("正在写作…")}</span>
@@ -550,6 +554,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         <div className="summary-foot">
           <span className="muted small">{t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: provider?.model ?? "AI" })}</span>
           <ReadAloud text={() => plainText(text)} />
+          <ExportArticlePDF title={title || `${ep.title} · ${t("精读")}`} content={() => documentContent.current?.innerHTML ?? ""} />
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重写")}</button>
         </div>
       )}
