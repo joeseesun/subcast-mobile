@@ -38,7 +38,7 @@ function SyncSummaryLine({ summary }: { summary?: BackendSyncSummary | null }) {
   if (summary.addedShows > 0) parts.push(t("新增 {n} 个订阅", { n: summary.addedShows }));
   if (summary.removedShows > 0) parts.push(t("移除 {n} 个订阅", { n: summary.removedShows }));
   if (summary.updatedEpisodes > 0) parts.push(t("更新 {n} 集进度", { n: summary.updatedEpisodes }));
-  if ((summary.updatedContent ?? 0) > 0) parts.push(t("更新 {n} 集导读/问答", { n: summary.updatedContent }));
+  if ((summary.updatedContent ?? 0) > 0) parts.push(t("更新 {n} 集字幕/导读/精读", { n: summary.updatedContent }));
   if ((summary.updatedAi ?? 0) > 0) parts.push(t("更新 {n} 项 AI 配置与密钥", { n: summary.updatedAi ?? 0 }));
   const detail = parts.length ? ` · ${parts.join(" · ")}` : summary.uploaded ? ` · ${t("已上传到云端")}` : "";
   return (
@@ -100,7 +100,7 @@ export function SyncSettings() {
     <div id="sync-settings-section">
       <SettingGroup
         title={t("跨设备同步（与桌面版互通）")}
-        footer={t("在手机与电脑之间同步订阅列表、自定义节目名、播放进度、导读精读问答以及 AI 配置与 API Key。")}
+        footer={t("在手机与电脑之间同步订阅列表、自定义节目名、播放进度、字幕、导读精读问答以及 AI 配置与 API Key。")}
       >
         <div className="sync-panel-wrap">
           <button
@@ -197,14 +197,14 @@ export function SyncSettings() {
         )}
       </SettingGroup>
 
-      <SettingGroup footer={t("打开后 API Key 也会同步：云同步端到端加密；iCloud、WebDAV 里以明文存放在同步文件中。")}>
+      <SettingGroup footer={t("关闭「同时同步当前选用的模型」后，各端可独立选择不同模型（如电脑用本地或大模型、手机用快模型），仍共享服务商、提示词与 API Key；API Key 在云同步下端到端加密，在 iCloud、WebDAV 里以明文存放。")}>
         <SettingsSwitch
           label={t("同时同步播放进度与已看状态")}
           value={sync.syncProgress}
           onChange={(syncProgress) => void patchSync({ syncProgress })}
         />
         <SettingsSwitch
-          label={t("同时同步导读、精读与问答")}
+          label={t("同时同步字幕、导读、精读与问答")}
           value={sync.syncContent}
           onChange={(syncContent) => void patchSync({ syncContent })}
         />
@@ -213,6 +213,13 @@ export function SyncSettings() {
           value={sync.syncAi}
           onChange={(syncAi) => void patchSync({ syncAi })}
         />
+        {sync.syncAi && (
+          <SettingsSwitch
+            label={t("同时同步当前选用的模型")}
+            value={!!sync.syncAiModels}
+            onChange={(syncAiModels) => void patchSync({ syncAiModels })}
+          />
+        )}
         <SettingsSwitch
           label={t("启动、切回前台或内容变更时自动同步")}
           value={sync.autoSync}

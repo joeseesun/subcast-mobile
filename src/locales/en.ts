@@ -1813,6 +1813,11 @@ const dict: Record<string, string> = {
   "精选金句": "Featured Quotes",
   "双语文稿": "Bilingual Transcript",
   "这一集还没有可导出的内容": "Nothing to export for this episode yet",
+  "更新 {n} 集字幕/导读/精读": "Updated subtitles, guides, or deep-reads for {n} episode(s)",
+  "在手机与电脑之间同步订阅列表、自定义节目名、播放进度、字幕、导读精读问答以及 AI 配置与 API Key。": "Sync subscriptions, custom show names, playback progress, subtitles, guides, deep-reads, Q&A, AI config, and API keys between phone and desktop.",
+  "关闭「同时同步当前选用的模型」后，各端可独立选择不同模型（如电脑用本地或大模型、手机用快模型），仍共享服务商、提示词与 API Key；API Key 在云同步下端到端加密，在 iCloud、WebDAV 里以明文存放。": "When off, each device can choose its own models (e.g., local or heavyweight models on desktop, fast models on mobile) while sharing providers, prompts, and API keys. API keys are E2E-encrypted on Cloud Sync and stored as plaintext in iCloud/WebDAV files.",
+  "同时同步字幕、导读、精读与问答": "Also sync subtitles, guides, deep-reads & Q&A",
+  "同时同步当前选用的模型": "Also sync selected active models",
 };
 
 export default dict;

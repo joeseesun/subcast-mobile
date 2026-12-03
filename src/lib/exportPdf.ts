@@ -1,10 +1,10 @@
 /**
- * [INPUT]: depends on invoke from @tauri-apps/api/core; IS_IOS from ./platform; api, ChatMessage, Episode from ./api;
+ * [INPUT]: depends on invoke from @tauri-apps/api/core; CAN_EXPORT_PDF from ./platform; api, ChatMessage, Episode from ./api;
  *          loadAiChapters, parseChapters from ./chapters; loadAiQuotes from ./quotes; useNotes from ./notes;
  *          useJobs from ./jobs; clock, date, duration from ./format; showName from ./picks; t from ./i18n; useStore from ../store
  * [OUTPUT]: provides escapeHtml, markdownToPrintHtml, cleanArticleHtmlForPrint, buildPdfHtml, savePdfDocument,
  *           exportSubtitlePdf, exportEpisodePdf, exportChatPdf
- * [POS]: sole PDF HTML builder and iOS native A4 PDF export/share pipeline in src/lib
+ * [POS]: sole PDF HTML builder and mobile (iOS & Android) native A4 PDF export/share pipeline in src/lib
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
 import { invoke } from "@tauri-apps/api/core";
@@ -16,7 +16,7 @@ import { t } from "./i18n";
 import { useJobs } from "./jobs";
 import { useNotes } from "./notes";
 import { showName } from "./picks";
-import { IS_IOS } from "./platform";
+import { CAN_EXPORT_PDF } from "./platform";
 import { loadAiQuotes } from "./quotes";
 import { useStore } from "../store";
 
@@ -501,14 +501,14 @@ export function buildPdfHtml(opts: {
 </html>`;
 }
 
-/** Renders an A4 HTML document into a native PDF and opens the system share sheet on iOS. */
+/** Renders an A4 HTML document into a native PDF on iOS (share sheet) or Android (system print/save PDF). */
 export async function savePdfDocument(opts: {
   title: string;
   meta?: string[];
   sourceUrl?: string;
   bodyHtml: string;
 }): Promise<boolean> {
-  if (!IS_IOS) return false;
+  if (!CAN_EXPORT_PDF) return false;
   const { settings } = useStore.getState();
   const html = buildPdfHtml({
     title: opts.title,

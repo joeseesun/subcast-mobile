@@ -18,6 +18,7 @@ export interface SyncSettings {
   syncProgress: boolean;
   syncContent: boolean;
   syncAi: boolean;
+  syncAiModels?: boolean;
 }
 
 export interface Settings {
@@ -234,6 +235,7 @@ export const DEFAULT_SYNC: SyncSettings = {
   syncProgress: true,
   syncContent: true,
   syncAi: true,
+  syncAiModels: false,
 };
 
 export const DEFAULTS: Settings = {

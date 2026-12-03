@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on react, lucide-react, @tauri-apps/plugin-opener; MobileSheet from ./MobileSheet; BrandGlyph from ./BrandGlyph;
  *          copyText / toClipboard from ./ChatActions;
- *          errorText from ../lib/api; selectionFeedback from ../lib/feedback; t from ../lib/i18n; IS_IOS from ../lib/platform; useStore from ../store
+ *          errorText from ../lib/api; selectionFeedback from ../lib/feedback; t from ../lib/i18n; CAN_EXPORT_PDF from ../lib/platform; useStore from ../store
  * [OUTPUT]: exports ArticleMoreMenu overflow trigger + MobileSheet for DeepRead, AI Article, and AI Summary headers
  * [POS]: folds the three copy variants, PDF export, Markdown export, external link opening, and regenerate/rewrite
  *        into a single `···` button on narrow screens. The headers keep no separate copy button.
@@ -13,7 +13,7 @@ import { Copy, ExternalLink, FileDown, Loader2, RefreshCw, Share } from "lucide-
 import { errorText, type Episode } from "../lib/api";
 import { selectionFeedback } from "../lib/feedback";
 import { t } from "../lib/i18n";
-import { IS_IOS } from "../lib/platform";
+import { CAN_EXPORT_PDF } from "../lib/platform";
 import { useStore } from "../store";
 import { BrandGlyph } from "./BrandGlyph";
 import { copyText, toClipboard, type CopyKind } from "./ChatActions";
@@ -39,7 +39,7 @@ export function ArticleMoreMenu({
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const hasPdf = IS_IOS && Boolean(onExportPdf);
+  const hasPdf = CAN_EXPORT_PDF && Boolean(onExportPdf);
   if (!copy?.text && !hasPdf && !onExportMd && !externalUrl && !onRewrite) return null;
 
   const runCopy = (kind: CopyKind) => {

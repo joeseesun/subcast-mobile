@@ -165,16 +165,27 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
   const askPrompt = (p: QuickPrompt) => { selectionFeedback(); countUse(p.id); setPromptSheet(false); send(p.body); };
 
   useEffect(() => {
-    setArchive([]);
-    if (!useChats.getState()[ep.id]?.loaded) {
+    const loadFromDb = () => {
+      if (useChats.getState()[ep.id]?.streaming != null) return;
       api.getBlob(ep.id, "chat").then((raw) => {
-        if (useChats.getState()[ep.id]?.loaded) return;
+        if (useChats.getState()[ep.id]?.streaming != null) return;
         let list: ChatMessage[] = [];
         try { list = raw ? JSON.parse(raw) : []; } catch { /* ignore */ }
         putChat(ep.id, { messages: list, loaded: true });
       });
+      api.getBlob(ep.id, "chat-archive").then((raw) => {
+        if (!raw) return;
+        try { setArchive(JSON.parse(raw)); } catch { /* ignore */ }
+      });
+    };
+    setArchive([]);
+    if (!useChats.getState()[ep.id]?.loaded) {
+      loadFromDb();
+    } else {
+      api.getBlob(ep.id, "chat-archive").then((raw) => { if (raw) try { setArchive(JSON.parse(raw)); } catch { /* ignore */ } });
     }
-    api.getBlob(ep.id, "chat-archive").then((raw) => { if (raw) try { setArchive(JSON.parse(raw)); } catch { /* ignore */ } });
+    window.addEventListener("subcast-sync-applied", loadFromDb);
+    return () => window.removeEventListener("subcast-sync-applied", loadFromDb);
   }, [ep.id]);
   // Follow new text only while the reader is at the bottom; scrolling up to reread is never interrupted.
   useEffect(() => { const pane = scroller.current; if (pane && atBottom) pane.scrollTop = pane.scrollHeight; }, [messages.length, streaming]);
@@ -371,7 +382,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
 }
 /** 导读 runs per episode outside the panel, so switching tabs or episodes mid-run neither loses the result
  *  nor offers to start (and pay for) the same run again. */
-interface GuideJob { summary?: string | null; streaming: string | null; error: string | null; needsSetup: boolean; shared?: boolean; checking?: boolean }
+interface GuideJob { summary?: string | null; streaming: string | null; error: string | null; needsSetup: boolean; shared?: boolean; checking?: boolean; model?: string | null }
 const useGuides = create<Record<string, GuideJob>>(() => ({}));
 const guideAborts = new Map<string, AbortController>();
 const putGuide = (id: string, p: Partial<GuideJob>) => useGuides.setState((s) => ({ [id]: { ...(s[id] ?? { streaming: null, error: null, needsSetup: false }), ...p } }));
@@ -401,24 +412,30 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   const uiLang = useLang((s) => s.lang);
 
   useEffect(() => {
-    if (useGuides.getState()[ep.id]?.streaming != null) return;
-    void (async () => {
-      const [v, from, savedLang] = await Promise.all([
+    const refresh = async (checkShared: boolean) => {
+      if (useGuides.getState()[ep.id]?.streaming != null) return;
+      const [v, from, savedLang, savedModel] = await Promise.all([
         api.getBlob(ep.id, "summary"),
         api.getBlob(ep.id, "summary-from"),
         api.getBlob(ep.id, "summary-lang"),
+        api.getBlob(ep.id, "summary-model"),
       ]);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
       if (v && cachedMatchesLang(v, from, savedLang, uiLang)) {
-        putGuide(ep.id, { summary: v, shared: from === "shared" });
+        putGuide(ep.id, { summary: v, shared: from === "shared", model: savedModel || null });
         return;
       }
+      if (!checkShared) return;
       // Someone may have shared one: checked before offering to generate (and pay for) it.
       putGuide(ep.id, { summary: null, checking: true });
       const hit = await api.sharedGuide(ep.id, uiLang).catch(() => null);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
       putGuide(ep.id, { checking: false, ...(hit ? { summary: hit, shared: true } : {}) });
-    })();
+    };
+    void refresh(true);
+    const onSync = () => { void refresh(false); };
+    window.addEventListener("subcast-sync-applied", onSync);
+    return () => window.removeEventListener("subcast-sync-applied", onSync);
   }, [ep.id, transcript, uiLang]);
 
   const run = async () => {
@@ -434,9 +451,12 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       // Some agents only stream: keep what arrived if the final answer comes back empty.
       const out = text.trim() ? text : (useGuides.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
-      putGuide(ep.id, { summary: out, shared: false });
+      const modelLabel = `${t(provider!.name)} · ${provider!.model}`;
+      putGuide(ep.id, { summary: out, shared: false, model: modelLabel });
       await api.setBlob(ep.id, "summary", out);
       void api.setBlob(ep.id, "summary-lang", uiLang);
+      void api.setBlob(ep.id, "summary-model", modelLabel);
+      void api.setBlob(ep.id, "summary-from", "");
       void api.shareGuide(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (ctl.signal.aborted) {
@@ -512,7 +532,7 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         </div>
       ) : (
         <div className="summary-foot">
-          <span className="muted small">{job?.shared ? t("来自共享导读，没有花你的额度") : `${provider ? t(provider.name) : ""} · ${provider?.model ?? ""}`}</span>
+          <span className="muted small">{job?.shared ? t("来自共享导读，没有花你的额度") : (job?.model || `${provider ? t(provider.name) : ""} · ${provider?.model ?? ""}`)}</span>
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重新生成")}</button>
         </div>
       )}
@@ -543,23 +563,29 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   const reading = useReadAlongPage(owner, articleRef);
   const readingHere = useReadAlong((s) => s.owner === owner);
   useEffect(() => {
-    if (useArticles.getState()[ep.id]?.streaming != null) return;
-    void (async () => {
-      const [v, from, savedLang] = await Promise.all([
+    const refresh = async (checkShared: boolean) => {
+      if (useArticles.getState()[ep.id]?.streaming != null) return;
+      const [v, from, savedLang, savedModel] = await Promise.all([
         api.getBlob(ep.id, "article"),
         api.getBlob(ep.id, "article-from"),
         api.getBlob(ep.id, "article-lang"),
+        api.getBlob(ep.id, "article-model"),
       ]);
       if (useArticles.getState()[ep.id]?.streaming != null) return;
       if (v && cachedMatchesLang(v, from, savedLang, uiLang)) {
-        putArticle(ep.id, { summary: v, shared: from === "shared" });
+        putArticle(ep.id, { summary: v, shared: from === "shared", model: savedModel || null });
         return;
       }
+      if (!checkShared) return;
       putArticle(ep.id, { summary: null, checking: true });
       const hit = await api.sharedArticle(ep.id, uiLang).catch(() => null);
       if (useArticles.getState()[ep.id]?.streaming != null) return;
       putArticle(ep.id, { checking: false, ...(hit ? { summary: hit, shared: true } : {}) });
-    })();
+    };
+    void refresh(true);
+    const onSync = () => { void refresh(false); };
+    window.addEventListener("subcast-sync-applied", onSync);
+    return () => window.removeEventListener("subcast-sync-applied", onSync);
   }, [ep.id, transcript, uiLang]);
   const run = async () => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
@@ -573,9 +599,12 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       const text = await writeArticle({ provider: provider!, title: ep.title, show: ctx.show, transcript: ctx.text, contextBlock: ctx.contextBlock, onDelta: (d) => putArticle(ep.id, { streaming: d }), signal: ctl.signal });
       const out = text.trim() ? text : (useArticles.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
-      putArticle(ep.id, { summary: out, shared: false });
+      const modelLabel = `${t(provider!.name)} · ${provider!.model}`;
+      putArticle(ep.id, { summary: out, shared: false, model: modelLabel });
       await api.setBlob(ep.id, "article", out);
       void api.setBlob(ep.id, "article-lang", uiLang);
+      void api.setBlob(ep.id, "article-model", modelLabel);
+      void api.setBlob(ep.id, "article-from", "");
       void api.shareArticle(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (ctl.signal.aborted) {
@@ -681,7 +710,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         </div>
       ) : (
         <div className="summary-foot">
-          <span className="muted small">{job?.shared ? t("来自共享精读，没有花你的额度") : t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: provider?.model ?? "AI" })}</span>
+          <span className="muted small">{job?.shared ? t("来自共享精读，没有花你的额度") : t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: job?.model || provider?.model || "AI" })}</span>
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重写")}</button>
         </div>
       )}

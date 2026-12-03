@@ -33,6 +33,10 @@ const KNOWN_AI_KEYS: &[&str] = &[
     "translateProvider",
     "translateMode",
     "translateQuality",
+    "refine",
+    "refineThinking",
+    "refineModel",
+    "reviewModel",
     "modelChosen",
     "thinkingMode",
     "chatPrompt",
@@ -124,6 +128,9 @@ pub struct SyncConfig {
     pub sync_content: bool,
     #[serde(default = "default_true")]
     pub sync_ai: bool,
+    /// Sync active task model slots & per-provider selected models (off by default so each device can pick its own models).
+    #[serde(default)]
+    pub sync_ai_models: bool,
 }
 
 fn default_webdav_path() -> String {
@@ -417,7 +424,128 @@ fn merge_chat_archive(a: &SyncBlobEntry, b: &SyncBlobEntry) -> Option<SyncBlobEn
     })
 }
 
+const TRANSCRIPT_SYNC_KIND: &str = "transcript-sync";
+const MAX_TRANSCRIPT_SYNC_BYTES: usize = 2_000_000;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SyncTranscriptSegment {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SyncTranscriptPayload {
+    v: u32,
+    source: String,
+    language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asr_model: Option<String>,
+    segments: Vec<SyncTranscriptSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zh: Option<Vec<Option<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zh_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zh_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zh_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zh_prompt_v: Option<String>,
+}
+
+fn transcript_source_score(source: &str, asr_model: Option<&str>) -> u32 {
+    let s = source.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "qiaomu" | "official" | "podcast-transcript" | "rss") {
+        return 40;
+    }
+    if s.starts_with("shared:") {
+        let inner = s.trim_start_matches("shared:");
+        if inner.contains("qwen3") || inner.contains("whisper") || inner.contains("cloud") {
+            return 28;
+        }
+        return 22;
+    }
+    if matches!(s.as_str(), "qwen3" | "whisper" | "cloud" | "youtube-manual" | "youtube-auto-polished")
+        || asr_model.is_some_and(|m| !m.trim().is_empty())
+    {
+        return 32;
+    }
+    if s == "youtube-auto" {
+        return 10;
+    }
+    15
+}
+
+fn translation_quality_score(p: &SyncTranscriptPayload) -> u32 {
+    let Some(items) = p.zh.as_ref() else { return 0 };
+    if items.len() != p.segments.len() || items.is_empty() {
+        return 0;
+    }
+    let filled = items
+        .iter()
+        .filter(|x| x.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .count();
+    if filled == 0 {
+        return 0;
+    }
+    let tier = p.zh_tier.as_deref().unwrap_or("");
+    let eng = p.zh_engine.as_deref().unwrap_or("");
+    let base = match (tier, eng) {
+        ("refined", _) => 40,
+        ("best", _) => 30,
+        ("fast", _) | (_, "llm") => 20,
+        (_, "shared") | (_, "youtube") => 14,
+        ("google", _) | (_, "google") => 5,
+        _ => 12,
+    };
+    ((base * filled as u64) / items.len() as u64).max(1) as u32
+}
+
+fn segments_signature(segs: &[SyncTranscriptSegment]) -> (usize, String) {
+    let mut h = Sha256::new();
+    for s in segs {
+        h.update(s.text.trim().as_bytes());
+        h.update(b"\n");
+    }
+    (segs.len(), hex::encode(h.finalize()))
+}
+
+fn merge_transcript_sync(a: &SyncBlobEntry, b: &SyncBlobEntry) -> Option<SyncBlobEntry> {
+    let pa: SyncTranscriptPayload = serde_json::from_str(&a.data).ok()?;
+    let pb: SyncTranscriptPayload = serde_json::from_str(&b.data).ok()?;
+    let same_segs = segments_signature(&pa.segments) == segments_signature(&pb.segments);
+    let score_a = if same_segs {
+        translation_quality_score(&pa)
+    } else {
+        transcript_source_score(&pa.source, pa.asr_model.as_deref()) + translation_quality_score(&pa)
+    };
+    let score_b = if same_segs {
+        translation_quality_score(&pb)
+    } else {
+        transcript_source_score(&pb.source, pb.asr_model.as_deref()) + translation_quality_score(&pb)
+    };
+    if score_a > score_b {
+        return Some(a.clone());
+    }
+    if score_b > score_a {
+        return Some(b.clone());
+    }
+    if b.updated_at > a.updated_at {
+        Some(b.clone())
+    } else {
+        Some(a.clone())
+    }
+}
+
 pub fn merge_blob_entry(kind: &str, a: &SyncBlobEntry, b: &SyncBlobEntry) -> SyncBlobEntry {
+    if kind == TRANSCRIPT_SYNC_KIND {
+        if let Some(merged) = merge_transcript_sync(a, b) {
+            return merged;
+        }
+    }
     if kind == "chat-archive" {
         if let Some(merged) = merge_chat_archive(a, b) {
             return merged;
@@ -1416,8 +1544,13 @@ pub fn is_synced_key_account(account: &str) -> bool {
 }
 
 /// The shared part of the settings (ai_sync.rs): what a change to it stamps `sync.ai_updated_at` for.
+pub fn extract_ai_settings_for_config(settings: &Value, sync_models: bool) -> BTreeMap<String, Value> {
+    ai_sync::shared_settings_with_models(settings, sync_models)
+}
+
 pub fn extract_ai_settings(settings: &Value) -> BTreeMap<String, Value> {
-    ai_sync::shared_settings(settings)
+    let sync_models = settings["sync"]["syncAiModels"].as_bool().unwrap_or(false);
+    extract_ai_settings_for_config(settings, sync_models)
 }
 
 fn known_key_accounts(eff_settings: &Value, ledger: &[db::SyncKeyLedger]) -> BTreeSet<String> {
@@ -1463,7 +1596,7 @@ fn known_key_accounts(eff_settings: &Value, ledger: &[db::SyncKeyLedger]) -> BTr
 }
 
 /// This device's AI-config object, keys included when `with_keys` (the `syncAi` switch covers both).
-fn build_local_ai_config(state: &AppState, eff_settings: &Value, with_keys: bool) -> Result<SyncAiConfig> {
+fn build_local_ai_config(state: &AppState, eff_settings: &Value, with_keys: bool, sync_models: bool) -> Result<SyncAiConfig> {
     let (device_id, ledger, stored_ts) = {
         let conn = state.db.lock().unwrap();
         let device_id = crate::install_id(&conn);
@@ -1473,7 +1606,7 @@ fn build_local_ai_config(state: &AppState, eff_settings: &Value, with_keys: bool
             .unwrap_or(0);
         (device_id, ledger, ts)
     };
-    let settings = extract_ai_settings(eff_settings);
+    let settings = extract_ai_settings_for_config(eff_settings, sync_models);
     let settings_updated_at = if stored_ts > 0 {
         stored_ts
     } else if !settings.is_empty() {
@@ -1517,6 +1650,7 @@ fn apply_merged_ai_to_local(
     state: &AppState,
     local: &SyncAiConfig,
     merged: &SyncAiConfig,
+    sync_models: bool,
 ) -> Result<(usize, bool)> {
     let mut updated_keys = 0usize;
     for (acc, entry) in &merged.keys {
@@ -1548,14 +1682,15 @@ fn apply_merged_ai_to_local(
 
     let mut settings_changed = false;
     let should_apply_settings = !merged.settings.is_empty()
-        && (merged.settings_updated_at > local.settings_updated_at || (local.settings.is_empty() && merged.settings != local.settings));
+        && (merged.settings_updated_at > local.settings_updated_at
+            || ((local.settings.is_empty() || local.settings_updated_at <= 1) && merged.settings != local.settings));
     if should_apply_settings {
         let mut stored = get_app_settings(state)?;
         if stored.is_null() {
             stored = serde_json::json!({});
         }
         if let Some(obj) = stored.as_object_mut() {
-            settings_changed = ai_sync::apply_settings(obj, &merged.settings, KNOWN_AI_KEYS);
+            settings_changed = ai_sync::apply_settings_with_mode(obj, &merged.settings, KNOWN_AI_KEYS, sync_models);
             let conn = state.db.lock().unwrap();
             if settings_changed {
                 let _ = db::set_setting(&conn, "app", &stored.to_string());
@@ -1683,6 +1818,72 @@ fn build_local_snapshot(
     } else {
         Vec::new()
     };
+    let mut bundles: BTreeMap<String, EpisodeSyncBundle> = BTreeMap::new();
+    if sync_content {
+        for tr in db::list_transcripts_for_sync(&conn)? {
+            if !is_safe_ep_id(&tr.episode_id) {
+                continue;
+            }
+            let Ok(segs) = serde_json::from_str::<Vec<SyncTranscriptSegment>>(&tr.segments_json) else {
+                continue;
+            };
+            if segs.is_empty() {
+                continue;
+            }
+            let zh_pair = db::get_blob_with_ts(&conn, &tr.episode_id, "zh").ok().flatten();
+            let (zh_items, zh_ts) = match zh_pair {
+                Some((raw, ts)) => {
+                    let parsed = serde_json::from_str::<Vec<Option<String>>>(&raw)
+                        .ok()
+                        .filter(|v| v.len() == segs.len() && v.iter().any(|x| x.as_deref().is_some_and(|s| !s.trim().is_empty())));
+                    let ts = if parsed.is_some() { ts } else { 0 };
+                    (parsed, ts)
+                }
+                None => (None, 0),
+            };
+            let asr_model = db::get_blob(&conn, &tr.episode_id, "asr-meta")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["model"].as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty());
+            let (zh_engine, zh_tier, zh_model, zh_prompt_v) = if zh_items.is_some() {
+                (
+                    db::get_blob(&conn, &tr.episode_id, "zh-engine").ok().flatten().filter(|s| !s.is_empty()),
+                    db::get_blob(&conn, &tr.episode_id, "zh-tier").ok().flatten().filter(|s| !s.is_empty()),
+                    db::get_blob(&conn, &tr.episode_id, "zh-model").ok().flatten().filter(|s| !s.is_empty()),
+                    db::get_blob(&conn, &tr.episode_id, "zh-prompt-v").ok().flatten().filter(|s| !s.is_empty()),
+                )
+            } else {
+                (None, None, None, None)
+            };
+            let payload = SyncTranscriptPayload {
+                v: 1,
+                source: tr.source,
+                language: tr.language,
+                asr_model,
+                segments: segs,
+                zh: zh_items,
+                zh_engine,
+                zh_tier,
+                zh_model,
+                zh_prompt_v,
+            };
+            let Ok(data) = serde_json::to_string(&payload) else { continue };
+            if data.len() > MAX_TRANSCRIPT_SYNC_BYTES {
+                continue;
+            }
+            let updated_at = tr.created_at.max(zh_ts).max(1);
+            bundles
+                .entry(tr.episode_id.clone())
+                .or_insert_with(|| EpisodeSyncBundle {
+                    episode_id: tr.episode_id,
+                    blobs: BTreeMap::new(),
+                })
+                .blobs
+                .insert(TRANSCRIPT_SYNC_KIND.to_string(), SyncBlobEntry { data, updated_at });
+        }
+    }
     drop(conn);
 
     let aliases = eff_settings["showAliases"].as_object();
@@ -1754,7 +1955,6 @@ fn build_local_snapshot(
 
     let mut favorites: Option<SyncBlobEntry> = None;
     let mut notes: Option<SyncBlobEntry> = None;
-    let mut bundles: BTreeMap<String, EpisodeSyncBundle> = BTreeMap::new();
     for row in synced_blobs {
         let entry = SyncBlobEntry {
             data: row.data,
@@ -1974,6 +2174,47 @@ async fn apply_merged_to_local(
     Ok((added_shows, removed_shows, updated_episodes, settings_changed, app_blobs_changed))
 }
 
+fn apply_synced_bundle_entry(conn: &rusqlite::Connection, ep_id: &str, kind: &str, entry: &SyncBlobEntry) -> bool {
+    if kind == TRANSCRIPT_SYNC_KIND {
+        let Ok(payload) = serde_json::from_str::<SyncTranscriptPayload>(&entry.data) else {
+            return false;
+        };
+        if payload.segments.is_empty() {
+            return false;
+        }
+        let Ok(segments_json) = serde_json::to_string(&payload.segments) else {
+            return false;
+        };
+        let zh_json = payload
+            .zh
+            .as_ref()
+            .filter(|v| v.len() == payload.segments.len() && v.iter().any(|x| x.as_deref().is_some_and(|s| !s.trim().is_empty())))
+            .and_then(|v| serde_json::to_string(v).ok());
+        let asr_meta = payload
+            .asr_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|m| serde_json::json!({ "source": payload.source, "model": m }).to_string());
+        return db::apply_sync_transcript_raw(
+            conn,
+            ep_id,
+            &payload.source,
+            &payload.language,
+            &segments_json,
+            entry.updated_at,
+            zh_json.as_deref(),
+            payload.zh_engine.as_deref(),
+            payload.zh_tier.as_deref(),
+            payload.zh_model.as_deref(),
+            payload.zh_prompt_v.as_deref(),
+            asr_meta.as_deref(),
+        )
+        .is_ok();
+    }
+    db::is_synced_blob(ep_id, kind)
+        && db::apply_sync_blob_raw(conn, ep_id, kind, &entry.data, entry.updated_at).is_ok()
+}
+
 async fn sync_episode_contents(
     state: &AppState,
     storage: &mut SyncStorage<'_>,
@@ -2005,9 +2246,7 @@ async fn sync_episode_contents(
                         let conn = state.db.lock().unwrap();
                         let mut changed = false;
                         for (kind, entry) in &bundle.blobs {
-                            if db::is_synced_blob(ep_id, kind)
-                                && db::apply_sync_blob_raw(&conn, ep_id, kind, &entry.data, entry.updated_at).is_ok()
-                            {
+                            if apply_synced_bundle_entry(&conn, ep_id, kind, entry) {
                                 changed = true;
                             }
                         }
@@ -2042,9 +2281,7 @@ async fn sync_episode_contents(
                             let conn = state.db.lock().unwrap();
                             for (kind, entry) in &merged_bundle.blobs {
                                 if loc_bundle.blobs.get(kind) != Some(entry)
-                                    && db::is_synced_blob(ep_id, kind)
-                                    && db::apply_sync_blob_raw(&conn, ep_id, kind, &entry.data, entry.updated_at)
-                                        .is_ok()
+                                    && apply_synced_bundle_entry(&conn, ep_id, kind, entry)
                                 {
                                     changed_local = true;
                                 }
@@ -2115,10 +2352,13 @@ async fn run_with_storage(
     let mut updated_ai = 0usize;
     let mut ai_uploaded = false;
     if cfg.sync_ai {
-        let local_ai = build_local_ai_config(state, eff_settings, true)?;
+        let local_ai = build_local_ai_config(state, eff_settings, true, cfg.sync_ai_models)?;
         let remote_ai = storage.read_ai_config().await?;
-        let merged_ai = ai_sync::merge(&local_ai, remote_ai.as_ref(), now_ms());
-        let (applied_ai, ai_settings_changed) = apply_merged_ai_to_local(state, &local_ai, &merged_ai)?;
+        let mut merged_ai = ai_sync::merge(&local_ai, remote_ai.as_ref(), now_ms());
+        if !cfg.sync_ai_models {
+            ai_sync::preserve_remote_provider_models(&mut merged_ai, remote_ai.as_ref());
+        }
+        let (applied_ai, ai_settings_changed) = apply_merged_ai_to_local(state, &local_ai, &merged_ai, cfg.sync_ai_models)?;
         if applied_ai > 0 || ai_settings_changed {
             updated_ai = applied_ai.max(usize::from(ai_settings_changed));
         }
@@ -2689,7 +2929,7 @@ mod tests {
             db::set_setting(&conn, "sync.ai_updated_at", "12345").unwrap();
         }
         let eff = get_app_settings(&state).unwrap();
-        let local_ai = build_local_ai_config(&state, &eff, false).unwrap();
+        let local_ai = build_local_ai_config(&state, &eff, false, true).unwrap();
         assert_eq!(local_ai.settings.get("chatProvider").unwrap(), &serde_json::json!("anthropic"));
         assert!(!local_ai.settings.contains_key("proxy"));
 
@@ -2940,6 +3180,87 @@ mod tests {
         if !cfg!(target_os = "ios") {
             assert!(rep.results.is_empty());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn transcript_sync_roundtrip_and_multi_model_conflict_keeps_pairs_atomic() {
+        let base = std::env::temp_dir().join(format!("subcast-tr-sync-{}", uuid::Uuid::new_v4()));
+        let sync_dir = base.join("icloud");
+        let st_pc = test_state(&base.join("pc"));
+        let st_phone = test_state(&base.join("phone"));
+
+        for st in [&st_pc, &st_phone] {
+            db::set_setting(
+                &st.db.lock().unwrap(),
+                "app",
+                &serde_json::json!({
+                    "sync": {
+                        "icloudEnabled": true,
+                        "icloudDir": sync_dir.to_string_lossy(),
+                        "syncContent": true
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut conn = st.db.lock().unwrap();
+            db::upsert_show(&conn, &Show { id: "s1".into(), kind: "podcast".into(), title: "S1".into(), feed_url: "https://ex.com/tr.xml".into(), ..Default::default() }).unwrap();
+            db::upsert_episodes(&mut conn, &[Episode { id: "ep_tr".into(), show_id: "s1".into(), guid: "g1".into(), title: "Ep".into(), ..Default::default() }]).unwrap();
+        }
+
+        // Phone initially grabbed YouTube auto captions with Google translate (newer timestamp),
+        // while PC transcribed with Qwen3-ASR + refined translation + Deep Read article.
+        {
+            let conn_phone = st_phone.db.lock().unwrap();
+            db::save_transcript(
+                &conn_phone,
+                &Transcript {
+                    episode_id: "ep_tr".into(),
+                    source: "youtube-auto".into(),
+                    language: "en".into(),
+                    segments: vec![
+                        Segment { start: 0.0, end: 1.0, text: "welcome".into(), words: None, speaker: None },
+                        Segment { start: 1.0, end: 2.0, text: "back".into(), words: None, speaker: None },
+                    ],
+                },
+            )
+            .unwrap();
+            db::set_blob(&conn_phone, "ep_tr", "zh", r#"["欢迎","回来"]"#).unwrap();
+            db::set_blob(&conn_phone, "ep_tr", "zh-engine", "google").unwrap();
+            db::set_blob(&conn_phone, "ep_tr", "zh-tier", "google").unwrap();
+        }
+        {
+            let conn_pc = st_pc.db.lock().unwrap();
+            db::save_transcript(
+                &conn_pc,
+                &Transcript {
+                    episode_id: "ep_tr".into(),
+                    source: "qwen3".into(),
+                    language: "en".into(),
+                    segments: vec![Segment { start: 0.0, end: 2.0, text: "Welcome back.".into(), words: None, speaker: None }],
+                },
+            )
+            .unwrap();
+            db::set_blob(&conn_pc, "ep_tr", "zh", r#"["欢迎回来。"]"#).unwrap();
+            db::set_blob(&conn_pc, "ep_tr", "zh-engine", "llm").unwrap();
+            db::set_blob(&conn_pc, "ep_tr", "zh-tier", "refined").unwrap();
+            db::set_blob(&conn_pc, "ep_tr", "article", "# 精读全文").unwrap();
+        }
+
+        sync_run(None, &st_pc, Some("icloud")).await.unwrap();
+        let rep_phone = sync_run(None, &st_phone, Some("icloud")).await.unwrap();
+        assert_eq!(rep_phone.results[0].updated_content, 1);
+
+        let conn_phone = st_phone.db.lock().unwrap();
+        let tr = db::get_transcript(&conn_phone, "ep_tr").unwrap().unwrap();
+        assert_eq!(tr.source, "qwen3");
+        assert_eq!(tr.segments.len(), 1);
+        assert_eq!(tr.segments[0].text, "Welcome back.");
+        assert_eq!(db::get_blob(&conn_phone, "ep_tr", "zh").unwrap().as_deref(), Some(r#"["欢迎回来。"]"#));
+        assert_eq!(db::get_blob(&conn_phone, "ep_tr", "zh-tier").unwrap().as_deref(), Some("refined"));
+        assert_eq!(db::get_blob(&conn_phone, "ep_tr", "article").unwrap().as_deref(), Some("# 精读全文"));
+        drop(conn_phone);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

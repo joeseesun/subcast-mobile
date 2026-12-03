@@ -52,11 +52,23 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
   useEffect(() => {
     let live = true;
     setHtml(undefined);
-    api.getBlob(ep.id, "deep-read").then(async (cached) => {
-      if (cached) { if (live) setHtml(cached); return; }
-      try { const d = await api.qiaomuDetail(ep.id); if (live) setHtml(d.deepRead ?? null); } catch { if (live) setHtml(null); }
-    });
-    return () => { live = false; };
+    const load = () => {
+      api.getBlob(ep.id, "deep-read").then(async (cached) => {
+        if (cached) { if (live) setHtml(cached); return; }
+        try { const d = await api.qiaomuDetail(ep.id); if (live) setHtml(d.deepRead ?? null); } catch { if (live) setHtml(null); }
+      });
+    };
+    load();
+    const onSync = () => {
+      api.getBlob(ep.id, "deep-read").then((cached) => {
+        if (live && cached) setHtml(cached);
+      }).catch(() => {});
+    };
+    window.addEventListener("subcast-sync-applied", onSync);
+    return () => {
+      live = false;
+      window.removeEventListener("subcast-sync-applied", onSync);
+    };
   }, [ep.id]);
   useEffect(() => { if (html === null) onMissing?.(); }, [html]);
   // Each sentence marked, so 朗读 can highlight it and a tap can read from it.

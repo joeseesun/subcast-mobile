@@ -52,6 +52,16 @@ pub const SHARED_KEYS: &[&str] = &[
     "ttsServices",
 ];
 
+/// Providers, prompts, and speech services shared regardless of whether per-device model selection is synced.
+pub const SHARED_ASSET_KEYS: &[&str] = &[
+    "providers",
+    "chatPrompt",
+    "chatPromptOn",
+    "quickPrompts",
+    "cloudAsr",
+    "ttsServices",
+];
+
 /// Task slots: a provider id and the model picked for it.
 const SLOTS: &[(&str, &str)] = &[
     ("defaultProvider", "defaultModel"),
@@ -86,12 +96,13 @@ fn local_slot(settings: &Map<String, Value>, slot: &str) -> bool {
     !id.is_empty() && is_local_only_provider(id, settings.get("providers").and_then(|p| p.get(id)))
 }
 
-/// The shared part of an app's settings object. Local-only providers are left out, and so is any slot that
-/// points at one (with its model): the other device could not run it.
-pub fn shared_settings(settings: &Value) -> BTreeMap<String, Value> {
+/// The shared part of an app's settings object. When `include_models` is false, active task model slots
+/// stay per device while providers, prompts, and speech service configs still sync.
+pub fn shared_settings_with_models(settings: &Value, include_models: bool) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let Some(obj) = settings.as_object() else { return out };
-    for &key in SHARED_KEYS {
+    let keys = if include_models { SHARED_KEYS } else { SHARED_ASSET_KEYS };
+    for &key in keys {
         let Some(v) = obj.get(key).filter(|v| !v.is_null()) else { continue };
         if key == "providers" {
             let kept: Map<String, Value> = v
@@ -103,13 +114,21 @@ pub fn shared_settings(settings: &Value) -> BTreeMap<String, Value> {
             out.insert(key.to_string(), v.clone());
         }
     }
-    for &(slot, model) in SLOTS {
-        if local_slot(obj, slot) {
-            out.remove(slot);
-            out.remove(model);
+    if include_models {
+        for &(slot, model) in SLOTS {
+            if local_slot(obj, slot) {
+                out.remove(slot);
+                out.remove(model);
+            }
         }
     }
     out
+}
+
+/// The shared part of an app's settings object. Local-only providers are left out, and so is any slot that
+/// points at one (with its model): the other device could not run it.
+pub fn shared_settings(settings: &Value) -> BTreeMap<String, Value> {
+    shared_settings_with_models(settings, true)
 }
 
 // ---- The object -----------------------------------------------------------------------------------------
@@ -194,10 +213,33 @@ pub fn same_content(a: &AiConfig, b: &AiConfig) -> bool {
     a.settings == b.settings && a.settings_updated_at == b.settings_updated_at && a.keys == b.keys
 }
 
-/// Writes shared settings into this device's settings object. `known` is the list of names this app uses.
-/// This device's local-only providers stay, and a slot set to one of them is not replaced.
-/// Returns whether anything changed.
-pub fn apply_settings(stored: &mut Map<String, Value>, shared: &BTreeMap<String, Value>, known: &[&str]) -> bool {
+/// Preserves the remote device's per-provider `model` fields inside `merged` when uploading from a device
+/// whose per-device model sync is disabled, so changing a model on phone does not clobber desktop defaults.
+pub fn preserve_remote_provider_models(merged: &mut AiConfig, remote: Option<&AiConfig>) {
+    let Some(remote_providers) = remote.and_then(|r| r.settings.get("providers")).and_then(Value::as_object) else {
+        return;
+    };
+    let Some(merged_providers) = merged.settings.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, def) in merged_providers.iter_mut() {
+        let Some(rem_model) = remote_providers.get(id).and_then(|d| d.get("model")).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(obj) = def.as_object_mut() {
+            obj.insert("model".to_string(), Value::String(rem_model.to_string()));
+        }
+    }
+}
+
+/// Writes shared settings into this device's settings object. When `sync_models` is false, only providers/prompts/speech
+/// assets apply and this device's active task slots + per-provider chosen models stay untouched.
+pub fn apply_settings_with_mode(
+    stored: &mut Map<String, Value>,
+    shared: &BTreeMap<String, Value>,
+    known: &[&str],
+    sync_models: bool,
+) -> bool {
     let before = stored.clone();
     let mut skip: Vec<&str> = Vec::new();
     for &(slot, model) in SLOTS {
@@ -210,15 +252,30 @@ pub fn apply_settings(stored: &mut Map<String, Value>, shared: &BTreeMap<String,
         if !known.contains(&k.as_str()) || skip.contains(&k.as_str()) {
             continue;
         }
+        if !sync_models && !SHARED_ASSET_KEYS.contains(&k.as_str()) {
+            continue;
+        }
         if k == "providers" {
-            let mut next: Map<String, Value> = stored
-                .get("providers")
-                .and_then(Value::as_object)
+            let local_providers = stored.get("providers").and_then(Value::as_object);
+            let mut next: Map<String, Value> = local_providers
                 .map(|m| m.iter().filter(|(id, def)| is_local_only_provider(id, Some(def))).map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
             for (id, def) in v.as_object().into_iter().flatten() {
                 if !is_local_only_provider(id, Some(def)) {
-                    next.insert(id.clone(), def.clone());
+                    let mut entry = def.clone();
+                    if !sync_models {
+                        if let Some(local_model) = local_providers
+                            .and_then(|m| m.get(id))
+                            .and_then(|d| d.get("model"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert("model".to_string(), Value::String(local_model.to_string()));
+                            }
+                        }
+                    }
+                    next.insert(id.clone(), entry);
                 }
             }
             stored.insert(k.clone(), Value::Object(next));
@@ -227,6 +284,13 @@ pub fn apply_settings(stored: &mut Map<String, Value>, shared: &BTreeMap<String,
         }
     }
     *stored != before
+}
+
+/// Writes shared settings into this device's settings object. `known` is the list of names this app uses.
+/// This device's local-only providers stay, and a slot set to one of them is not replaced.
+/// Returns whether anything changed.
+pub fn apply_settings(stored: &mut Map<String, Value>, shared: &BTreeMap<String, Value>, known: &[&str]) -> bool {
+    apply_settings_with_mode(stored, shared, known, true)
 }
 
 #[cfg(test)]
@@ -319,5 +383,60 @@ mod tests {
         assert_eq!(stored["providers"], json!({ "agent:claude": { "protocol": "cli" }, "deepseek": { "model": "v4" } }));
         assert!(!stored.contains_key("defaultProvider"), "a name this app does not know is not written");
         assert!(!apply_settings(&mut stored, &shared, &known), "applying twice changes nothing");
+    }
+
+    #[test]
+    fn independent_model_mode_shares_providers_without_overwriting_device_models() {
+        let mut stored = json!({
+            "providers": {
+                "deepseek": { "protocol": "openai", "baseUrl": "https://api.deepseek.com/v1", "model": "deepseek-flash" }
+            },
+            "chatProvider": "deepseek",
+            "chatModel": "",
+            "translateProvider": "google-gemini"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let remote = cfg(
+            json!({
+                "providers": {
+                    "deepseek": { "protocol": "openai", "baseUrl": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro" },
+                    "anthropic": { "protocol": "anthropic", "baseUrl": "https://api.anthropic.com", "model": "claude-opus-5-5" }
+                },
+                "chatProvider": "anthropic",
+                "chatModel": "claude-opus-5-5",
+                "translateProvider": "anthropic",
+                "chatPrompt": "concise"
+            }),
+            200,
+            &[],
+        );
+        let local_assets = shared_settings_with_models(&Value::Object(stored.clone()), false);
+        assert!(!local_assets.contains_key("chatProvider"));
+        assert!(local_assets.contains_key("providers"));
+
+        let mut merged = merge(
+            &AiConfig {
+                version: VERSION,
+                updated_at: 250,
+                device_id: "mobile".into(),
+                settings: local_assets,
+                settings_updated_at: 250,
+                keys: BTreeMap::new(),
+            },
+            Some(&remote),
+            250,
+        );
+        preserve_remote_provider_models(&mut merged, Some(&remote));
+        assert_eq!(merged.settings["providers"]["deepseek"]["model"], "deepseek-v4-pro");
+        assert_eq!(merged.settings["chatProvider"], "anthropic");
+
+        let known = ["providers", "chatProvider", "chatModel", "translateProvider", "chatPrompt"];
+        assert!(apply_settings_with_mode(&mut stored, &merged.settings, &known, false));
+        assert_eq!(stored["chatProvider"], "deepseek", "mobile keeps its own active slot");
+        assert_eq!(stored["translateProvider"], "google-gemini");
+        assert_eq!(stored["providers"]["deepseek"]["model"], "deepseek-flash", "mobile keeps its own provider model");
+        assert_eq!(stored["chatPrompt"], "concise", "prompts still sync");
     }
 }

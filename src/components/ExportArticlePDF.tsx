@@ -3,7 +3,7 @@ import { FileDown, Loader2 } from "lucide-react";
 import { errorText } from "../lib/api";
 import { cleanArticleHtmlForPrint, savePdfDocument } from "../lib/exportPdf";
 import { t } from "../lib/i18n";
-import { IS_IOS } from "../lib/platform";
+import { CAN_EXPORT_PDF } from "../lib/platform";
 import { useStore } from "../store";
 
 export function ExportArticlePDF({ title, content, compact }: {
@@ -12,7 +12,7 @@ export function ExportArticlePDF({ title, content, compact }: {
   compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
-  if (!IS_IOS) return null;
+  if (!CAN_EXPORT_PDF) return null;
   const exportPDF = async () => {
     setBusy(true);
     try {
