@@ -598,16 +598,25 @@
 }
 .m-episode .deep-head .ra-start {
   height: 32px;
-  padding: 0 12px 0 10px;
+  padding: 0 11px 0 9px;
   border-radius: 16px;
   font-size: 13px;
   gap: 5px;
 }
 .m-episode .deep-head .ra-start > svg { width: 15px; height: 15px; }
+.m-episode .deep-head .ra-rate {
+  height: 30px;
+  min-width: 34px;
+  padding: 0 7px;
+  margin-inline-start: 2px;
+}
 .m-episode .deep-head :is(.ra-icon, .aa-btn, .icon-btn) {
-  width: 36px; height: 36px; min-width: 36px; min-height: 36px;
+  width: 34px; height: 34px; min-width: 34px; min-height: 34px;
   border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
+}
+.m-episode .deep-head.ra-on .ra-icon {
+  width: 32px; height: 32px; min-width: 32px; min-height: 32px;
 }
 .m-episode .deep-head :is(.ra-icon, .icon-btn) > svg { width: 17px; height: 17px; }
 .m-episode .deep-head .aa-btn { font-size: 15.5px; line-height: 1; }

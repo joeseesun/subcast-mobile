@@ -11,7 +11,7 @@ import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
 import { hasActiveSelection } from "../lib/selection";
 import { Modal } from "./Chrome";
-import { ReadAloudSettings } from "./ReadAloud";
+import { ReadAloudRateButton, ReadAloudSettings } from "./ReadAloud";
 
 /** The header controls. `owner` names the article; `sentences` are its marked sentences. */
 export function ReadAlongControls({ owner, sentences }: { owner: string; sentences: string[] }) {
@@ -36,6 +36,7 @@ export function ReadAlongControls({ owner, sentences }: { owner: string; sentenc
           <Volume2 size={16} aria-hidden /> {resume ? t("继续朗读") : t("朗读")}
         </button>
         {resume > 0 && <button className="ra-icon" aria-label={t("从头读")} onClick={() => startReading(owner, sentences, 0)}><RotateCcw size={17} /></button>}
+        <ReadAloudRateButton />
         {settingsButton}
       </> : (
         <div className="ra-bar" role="group" aria-label={t("朗读控制")}>
@@ -45,6 +46,7 @@ export function ReadAlongControls({ owner, sentences }: { owner: string; sentenc
           </button>
           <button className="ra-icon" aria-label={t("下一句")} disabled={index >= total - 1} onClick={() => seekReading(index + 1)}><SkipForward size={17} /></button>
           <span className="ra-pos" aria-live="polite">{state === "ended" ? t("读完了") : busy && index === 0 ? t("正在准备…") : `${index + 1} / ${total}`}</span>
+          <ReadAloudRateButton />
           {settingsButton}
           <button className="ra-icon" aria-label={t("停止朗读")} onClick={stopReading}><X size={18} /></button>
         </div>

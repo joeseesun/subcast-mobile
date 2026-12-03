@@ -1,11 +1,16 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, AudioLines, ChevronRight, Loader2, MessagesSquare, PenLine, RefreshCw, Settings2, Square, SquarePen, Zap } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, AudioLines, ChevronRight, FileText, Loader2, MessagesSquare, PenLine, RefreshCw, Settings2, Square, SquarePen, Zap } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
 import { askEpisode, summaryPrompt, writeArticle } from "../lib/ai";
 import { buildAiTranscript, formatEpisodeContextBlock, resolveEpisodeAiContext, type EpisodeAiContext } from "../lib/episodeContext";
+import { parseClock } from "../lib/format";
 import { t, tk, useLang } from "../lib/i18n";
+import { markdownToHtml } from "../lib/markdownHtml";
+import { useReadAlong } from "../lib/readAlong";
+import { hasActiveSelection } from "../lib/selection";
+import { markSentences } from "../lib/sentences";
 import { quickPrompts } from "../lib/settings";
 import { ChatPrefsDialog, ModelPicker, promptIcon, shortModel } from "./ChatTools";
 import { llmReady, useJobs } from "../lib/jobs";
@@ -13,6 +18,7 @@ import { warmAgent } from "../lib/agents";
 import { selectionFeedback } from "../lib/feedback";
 import { providerFor, useStore } from "../store";
 import { Markdown } from "./Markdown";
+import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
 import { ReadAloud } from "./ReadAloud";
 import { ExportArticlePDF } from "./ExportArticlePDF";
 import { ReadPrefsButton } from "./ReadPrefs";
@@ -451,6 +457,14 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   }
   return (
     <div className={`summary ${streaming != null ? "is-streaming" : ""}`}>
+      {streaming == null && (
+        <div className="deep-head summary-head">
+          <span className="deep-badge"><FileText size={13} /><span className="deep-badge-text">{t("AI 导读")}</span></span>
+          <span className="spacer" />
+          <ReadAloud text={() => plainText(text)} />
+          <ExportArticlePDF title={`${ep.title} · ${t("导读")}`} content={() => documentContent.current?.innerHTML ?? ""} compact />
+        </div>
+      )}
       <Markdown text={text} onSeek={seek} ref={documentContent} />
       {streaming != null ? (
         <div className="stream-stop-row">
@@ -460,8 +474,6 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       ) : (
         <div className="summary-foot">
           <span className="muted small">{job?.shared ? t("来自共享导读，没有花你的额度") : `${provider ? t(provider.name) : ""} · ${provider?.model ?? ""}`}</span>
-          <ReadAloud text={() => plainText(text)} />
-          <ExportArticlePDF title={`${ep.title} · ${t("导读")}`} content={() => documentContent.current?.innerHTML ?? ""} />
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重新生成")}</button>
         </div>
       )}
@@ -478,7 +490,7 @@ const putArticle = (id: string, p: Partial<GuideJob>) => useArticles.setState((s
 /** For an episode without a 乔木精读 article: a readable Chinese article written from the full subtitles in the
  *  乔木写作 style, kept with the episode. Section headings carry the time they start, so they play from there. */
 export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
-  const documentContent = useRef<HTMLDivElement>(null);
+  const articleRef = useRef<HTMLElement>(null);
   const { hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
@@ -486,6 +498,9 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   const article = job?.summary ?? null;
   const streaming = job?.streaming ?? null;
   const error = job?.error ?? null;
+  const owner = `article:${ep.id}`;
+  const reading = useReadAlongPage(owner, articleRef);
+  const readingHere = useReadAlong((s) => s.owner === owner);
   useEffect(() => {
     if (useArticles.getState()[ep.id]?.streaming != null) return;
     void api.getBlob(ep.id, "article").then((v) => { if (v && useArticles.getState()[ep.id]?.streaming == null) putArticle(ep.id, { summary: v }); });
@@ -518,6 +533,18 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   };
   const stop = () => articleAborts.get(ep.id)?.abort();
   const text = streaming ?? article;
+  const [first, ...rest] = (text ?? "").split("\n");
+  const title = /^#\s+/.test(first) ? first.replace(/^#\s+/, "") : null;
+  const bodyMd = title ? rest.join("\n") : (text ?? "");
+  const stampTitle = t("跳到这里播放");
+  const renderedHtml = useMemo(
+    () => (streaming == null && bodyMd ? markdownToHtml(bodyMd, stampTitle) : ""),
+    [streaming, bodyMd, stampTitle],
+  );
+  const marked = useMemo(
+    () => (renderedHtml ? markSentences(renderedHtml) : { html: "", sentences: [] }),
+    [renderedHtml],
+  );
   if (!text && !hasContent) return <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="article" connected={connected} onSubtitles={onSubtitles} /></div>;
   if (!text && connected === false) return <div className="ai-guide-wrap"><AiConnectCard feature="article" /></div>;
   if (!text && streaming != null) return (
@@ -538,13 +565,39 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       <button className="btn primary" onClick={run}><PenLine size={16} /> {t("用 AI 写一篇精读")}</button>
     </div>
   );
-  const [first, ...rest] = text.split("\n");
-  const title = /^#\s+/.test(first) ? first.replace(/^#\s+/, "") : null;
+  const handleArticleClick = (e: React.MouseEvent) => {
+    if (hasActiveSelection()) return;
+    if (reading.onClick(e)) return;
+    const ts = (e.target as HTMLElement).closest<HTMLElement>("[data-t]");
+    if (ts?.dataset.t) {
+      const s = parseClock(ts.dataset.t);
+      if (s != null) {
+        selectionFeedback();
+        seek(s);
+      }
+    }
+  };
   return (
-    <div className={`summary ai-article ${streaming != null ? "is-streaming" : ""}`}>
-      <div className="article-head"><span className="deep-badge ai"><PenLine size={13} /> {t("AI 精读")}</span><ReadPrefsButton /></div>
+    <div className={`deep-read summary ai-article ${streaming != null ? "is-streaming" : ""}`}>
+      <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
+        <span className="deep-badge ai"><PenLine size={13} /><span className="deep-badge-text">{t("AI 精读")}</span></span>
+        <span className="spacer" />
+        {streaming == null && <ReadAlongControls owner={owner} sentences={marked.sentences} />}
+        <ReadPrefsButton />
+        {streaming == null && <ExportArticlePDF title={title || `${ep.title} · ${t("精读")}`} content={() => renderedHtml} compact />}
+      </div>
       {title && <h1 className="article-title">{title}</h1>}
-      <Markdown text={title ? rest.join("\n") : text} onSeek={seek} ref={documentContent} />
+      {streaming == null ? (
+        <article
+          ref={articleRef}
+          className="deep-body markdown"
+          dangerouslySetInnerHTML={{ __html: marked.html }}
+          onClick={handleArticleClick}
+        />
+      ) : (
+        <Markdown text={bodyMd} onSeek={seek} />
+      )}
+      {streaming == null && reading.backToReading}
       {streaming != null ? (
         <div className="stream-stop-row">
           <span className="muted small"><Loader2 size={13} className="spin" /> {t("正在写作…")}</span>
@@ -553,8 +606,6 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       ) : (
         <div className="summary-foot">
           <span className="muted small">{t("按乔木写作风格，由 {model} 根据全文字幕写成", { model: provider?.model ?? "AI" })}</span>
-          <ReadAloud text={() => plainText(text)} />
-          <ExportArticlePDF title={title || `${ep.title} · ${t("精读")}`} content={() => documentContent.current?.innerHTML ?? ""} />
           <button className="btn ghost sm" onClick={run}><RefreshCw size={13} /> {t("重写")}</button>
         </div>
       )}

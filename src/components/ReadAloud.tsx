@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Modal } from "./Chrome";
 import { useShallow } from "zustand/react/shallow";
-import { ExternalLink, Settings2, Square, Volume2 } from "lucide-react";
+import { Check, ExternalLink, Settings2, Square, Volume2 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { speak, stopSpeaking } from "../lib/tts";
 import { keyAccount, SERVICES, serviceOf, systemVoices, type TtsService } from "../lib/voices";
@@ -12,7 +12,46 @@ import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
 import { KeyField, SettingGroup, SettingSelect, SettingsSwitch, SettingText } from "./SettingRows";
 import { MIMO_PLAN_BASE_URL, MIMO_PLAN_ID } from "../lib/mimo";
-import { TTS_RATES } from "../lib/speechRate";
+import { speechRate, TTS_RATES } from "../lib/speechRate";
+import { selectionFeedback } from "../lib/feedback";
+import { MobileSheet, presentNativeChoices } from "./MobileSheet";
+
+export function ReadAloudRateButton() {
+  const rate = speechRate(useStore((s) => s.settings.ttsRate));
+  const [webSheet, setWebSheet] = useState(false);
+  const options = Array.from(new Set([...TTS_RATES, rate])).sort((a, b) => a - b);
+  const labelOf = (v: number) => (v === 1 ? `1× · ${t("正常")}` : `${v}×`);
+  const choose = (value: number) => {
+    const state = useStore.getState();
+    if (speechRate(state.settings.ttsRate) === value) return;
+    selectionFeedback();
+    void state.saveSettings({ ttsRate: value });
+  };
+  const open = async (trigger: HTMLButtonElement) => {
+    const choice = await presentNativeChoices(
+      t("朗读语速"),
+      options.map((v) => ({ id: String(v), title: labelOf(v), selected: v === rate })),
+      trigger,
+    );
+    if (choice === null) { setWebSheet(true); return; }
+    const value = options.find((v) => String(v) === choice);
+    if (value !== undefined) choose(value);
+  };
+  return <>
+    <button
+      type="button"
+      className={`ra-rate ${rate === 1 ? "" : "fast"}`}
+      aria-label={`${t("朗读语速")} ${rate}×`}
+      aria-haspopup="dialog"
+      onClick={(e) => void open(e.currentTarget)}
+    >{rate}×</button>
+    {webSheet && <MobileSheet title={t("朗读语速")} onClose={() => setWebSheet(false)}>
+      {options.map((v) => <button key={v} aria-pressed={v === rate} onClick={() => { setWebSheet(false); choose(v); }}>
+        {labelOf(v)}{v === rate && <Check className="row-check" />}
+      </button>)}
+    </MobileSheet>}
+  </>;
+}
 
 export function ReadAloud({ text, title }: { text: () => string; title?: string }) {
   const speaking = useStore((s) => s.speaking);
@@ -23,6 +62,7 @@ export function ReadAloud({ text, title }: { text: () => string; title?: string 
       {speaking
         ? <button className="ra-start on" onClick={stopSpeaking}><Square size={13} fill="currentColor" aria-hidden /> {t("停止朗读")}</button>
         : <button className="ra-start" title={title ?? t("朗读")} onClick={read}><Volume2 size={16} aria-hidden /> {t("朗读")}</button>}
+      <ReadAloudRateButton />
       <button className="ra-icon" aria-label={t("朗读设置")} onClick={() => setOpen(true)}><Settings2 size={18} /></button>
       {open && createPortal(<Modal title={t("朗读设置")} className="settings-modal" done onClose={() => setOpen(false)}><ReadAloudSettings /></Modal>, document.body)}
     </div>

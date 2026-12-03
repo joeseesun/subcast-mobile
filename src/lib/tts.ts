@@ -1,11 +1,14 @@
 import { useStore } from "../store";
 import { t } from "./i18n";
+import { speechRate } from "./speechRate";
 import { speakSystem, synthesize, type Spoken } from "./voices";
 
 /** Reads text aloud with the chosen voice service (voices.ts), a sentence-aligned chunk (≤ 900 chars) at a time,
  *  prefetching the next; the phone's own voice speaks it directly. */
 let session = 0;
 let stopAudio: (() => void) | null = null;
+let activeAudio: HTMLAudioElement | null = null;
+let activeSynthRate = 1;
 
 export function chunks(text: string, max = 900): string[] {
   const parts = text.replace(/\s+\n/g, "\n").split(/(?<=[。！？!?；;\n])/);
@@ -27,6 +30,7 @@ export function stopSpeaking() {
   session++;
   stopAudio?.();
   stopAudio = null;
+  activeAudio = null;
   if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
   useStore.getState().set({ speaking: false });
 }
@@ -47,14 +51,17 @@ export async function speak(text: string, onError?: (m: string) => void) {
       if (spoken.kind === "system") { next = fetchPart(i + 1); await speakSystem(parts[i]); if (id !== session) return; continue; }
       next = fetchPart(i + 1);
       const el = new Audio(spoken.url);
+      activeAudio = el;
+      activeSynthRate = spoken.synthesisRate;
       el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
-      el.onloadedmetadata = () => { el.playbackRate = spoken.playbackRate; };
+      el.onloadedmetadata = () => { el.playbackRate = Math.max(0.5, Math.min(3, speechRate(useStore.getState().settings.ttsRate) / activeSynthRate)); };
       await new Promise<void>((resolve, reject) => {
         stopAudio = () => { el.pause(); resolve(); };
         el.onended = () => resolve();
         el.onerror = () => reject(new Error(t("音频播放失败")));
         void el.play().catch(reject);
       });
+      if (activeAudio === el) activeAudio = null;
       if (id !== session) return;
     }
   } catch (e) {
@@ -62,7 +69,15 @@ export async function speak(text: string, onError?: (m: string) => void) {
   } finally {
     if (id === session) {
       stopAudio = null;
+      activeAudio = null;
       useStore.getState().set({ speaking: false });
     }
   }
 }
+
+useStore.subscribe((s, prev) => {
+  if (activeAudio && s.settings.ttsRate !== prev.settings.ttsRate) {
+    const next = Math.max(0.5, Math.min(3, speechRate(s.settings.ttsRate) / activeSynthRate));
+    activeAudio.defaultPlaybackRate = activeAudio.playbackRate = next;
+  }
+});

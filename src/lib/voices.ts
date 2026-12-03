@@ -221,7 +221,7 @@ export async function chooseDefaultEngine() {
   await useStore.getState().saveSettings({ ttsEngine: doubao ? "doubao" : deepseek ? "deepseek" : "edge" });
 }
 
-export type Spoken = { kind: "audio"; url: string; playbackRate: number } | { kind: "system" };
+export type Spoken = { kind: "audio"; url: string; playbackRate: number; synthesisRate: number } | { kind: "system" };
 
 /** Makes `text` into audio with the chosen service (or says to use the phone's voice). */
 export async function synthesize(text: string, opts?: { engine?: string; voice?: string }): Promise<Spoken> {
@@ -234,14 +234,14 @@ export async function synthesize(text: string, opts?: { engine?: string; voice?:
     const data = await invoke<string>("plugin:mobile|render_speech", {
       text, voice: voice?.voiceURI, language: voice?.lang ?? speechLanguage(text),
     });
-    return { kind: "audio", url: `data:audio/wav;base64,${data}`, playbackRate: rate };
+    return { kind: "audio", url: `data:audio/wav;base64,${data}`, playbackRate: rate, synthesisRate: 1 };
   }
   const speeds = speechRates(svc.protocol, rate);
   const out = await api.ttsSynthesize({
     engine: svc.id, protocol: svc.protocol, baseUrl: svc.baseUrl || undefined, model: svc.model || undefined,
     voice: opts?.voice ?? svc.voice, resource: svc.resource || undefined, text, rate: speeds.synthesis, needsKey: svc.needsKey,
   });
-  return { kind: "audio", url: `data:${out.mime};base64,${out.data}`, playbackRate: speeds.playback };
+  return { kind: "audio", url: `data:${out.mime};base64,${out.data}`, playbackRate: speeds.playback, synthesisRate: speeds.synthesis };
 }
 
 /** The phone's voices for Chinese and English, best first (enhanced/premium before compact). */

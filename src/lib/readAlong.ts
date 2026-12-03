@@ -7,6 +7,7 @@ import { stopHooks, stopSpeaking } from "./tts";
 import { estimateMarks, spokenChars, type Mark } from "./sentences";
 import { t } from "./i18n";
 import { serviceOf, speakSystem, synthesize, type Spoken } from "./voices";
+import { speechRate } from "./speechRate";
 
 export type ReadState = "idle" | "loading" | "playing" | "paused" | "ended" | "error";
 
@@ -28,6 +29,7 @@ const set = (p: Partial<ReadAlong>) => useReadAlong.setState(p);
 
 let gen = 0;
 let audio: HTMLAudioElement | null = null;
+let audioSynthRate = 1;
 /** The phone's own voice is speaking the current sentence (no audio element then). */
 let system = false;
 let raf = 0;
@@ -102,6 +104,7 @@ async function playFrom(i: number) {
     if (i + 1 < sentences.length) synth(sentences[i + 1]).catch(() => {});
     const el = new Audio(spoken.url);
     el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
+    audioSynthRate = spoken.synthesisRate;
     audio = el;
     let marks: Mark[] = [];
     el.onloadedmetadata = () => { el.playbackRate = spoken.playbackRate; marks = estimateMarks(text, el.duration); };
@@ -167,7 +170,15 @@ export function stopReading() {
 // Something else started speaking (another 朗读 button): this stops.
 stopHooks.add(() => { if (useReadAlong.getState().owner) stopReading(); });
 
-// The episode starting to play pauses the reading.
+// The episode starting to play pauses the reading; changing 语速 applies right away.
 useStore.subscribe((s, prev) => {
   if (s.playing && !prev.playing && useReadAlong.getState().state === "playing") toggleReading();
+  if (s.settings.ttsRate !== prev.settings.ttsRate) {
+    if (audio) {
+      const next = Math.max(0.5, Math.min(3, speechRate(s.settings.ttsRate) / audioSynthRate));
+      audio.defaultPlaybackRate = audio.playbackRate = next;
+    } else if (system && useReadAlong.getState().state === "playing") {
+      seekReading(useReadAlong.getState().index);
+    }
+  }
 });
