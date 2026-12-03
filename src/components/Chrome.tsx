@@ -2,12 +2,13 @@ import { useShallow } from "zustand/react/shallow";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, ClipboardPaste, Link2, ListMusic, Loader2, Plus, Search, X, Import } from "lucide-react";
-import { api, errorText, type SearchResult } from "../lib/api";
+import { api, errorText } from "../lib/api";
 import { selectionFeedback } from "../lib/feedback";
 import { useLibrary } from "../lib/library";
 import { ImportPanel, isPhoneNative } from "./ImportPanel";
 import { useStore } from "../store";
-import { PICKS, curatedInputForLink, deepPickFor, findSubscribedShow, isSubscribed, mergeCuratedSearchResults, pickName, showName, type Pick } from "../lib/picks";
+import { PICKS, curatedInputForLink, deepPickFor, findSubscribedShow, isSubscribed, pickName, showName } from "../lib/picks";
+import { looksLikeLink, useSubscriptionSearch, type MergedSearchResult } from "../lib/searchShows";
 import { isChineseUi, t, tr, useLang } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
 import { useShowName } from "../lib/zh";
@@ -53,31 +54,6 @@ export function LibraryShows() {
   );
 }
 
-const looksLikeLink = (t: string) => /^(https?:\/\/|@)|youtube\.com|youtu\.be|xiaoyuzhoufm\.com|feed\.xyzfm\.space|podcasts\.apple\.com|\.(xml|rss)\b/i.test(t.trim());
-
-type MergedSearchResult = SearchResult & { pick?: Pick };
-
-function useSubscriptionSearch(input: string, limit: number) {
-  const term = looksLikeLink(input) ? "" : input.trim();
-  const [search, setSearch] = useState<{ term: string; results: MergedSearchResult[] | null; error?: string } | null>(null);
-  useEffect(() => {
-    if (!term) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      void api.searchPodcasts(term, /[\u4e00-\u9fff]/.test(term) ? "CN" : "US").then((raw) => {
-        if (active) setSearch({ term, results: mergeCuratedSearchResults(term, raw, limit) });
-      }, (error) => {
-        if (!active) return;
-        const local = mergeCuratedSearchResults(term, [], limit);
-        setSearch(local.length ? { term, results: local } : { term, results: null, error: errorText(error) });
-      });
-    }, 300);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [term, limit]);
-  const current = term && search?.term === term ? search : null;
-  return { searching: Boolean(term && !current), results: current?.results ?? null, error: current?.error };
-}
-
 function SubscriptionResult({ result, subscribed, adding, onOpen, onSubscribe }: {
   result: MergedSearchResult; subscribed: boolean; adding: string | null; onOpen: () => void; onSubscribe: () => void;
 }) {
@@ -101,34 +77,9 @@ function SubscriptionResult({ result, subscribed, adding, onOpen, onSubscribe }:
   </div>;
 }
 
-/** The bar above every page: back, one search box that subscribes to pasted links or searches by name, settings. */
+/** Discover header with native full-screen search trigger pill and import shortcut. */
 export function TopBar() {
-  const { history, back, reloadShows, go, openEpisode, notify, shows } = useStore(useShallow((s) => ({ history: s.history, back: s.back, reloadShows: s.reloadShows, go: s.go, openEpisode: s.openEpisode, notify: s.notify, shows: s.shows })));
-  const [q, setQ] = useState("");
-  const [open, setOpen] = useState(false);
-  const [adding, setAdding] = useState<string | null>(null);
-  const { searching, results, error } = useSubscriptionSearch(q, 8);
-  const link = looksLikeLink(q);
-  const subscribe = async (input: string, title?: string) => {
-    if (adding != null) return;
-    setAdding(input);
-    try {
-      const r = await api.addSubscription(input, title ? { title } : undefined);
-      setQ(""); setOpen(false);
-      if (r.show) { await reloadShows(); scheduleAutoSync(); notify(t("已订阅「{name}」", { name: r.show.title })); go({ kind: "show", id: r.show.id }); }
-      else if (r.episode) openEpisode(r.episode);
-    } catch (e) { notify(errorText(e)); } finally { setAdding(null); }
-  };
-  const openResult = (r: MergedSearchResult) => {
-    const sub = findSubscribedShow(r, shows);
-    (document.activeElement as HTMLElement | null)?.blur?.();
-    setOpen(false);
-    setQ("");
-    go(sub
-      ? { kind: "show", id: sub.id }
-      : { kind: "channel", input: r.feedUrl, meta: { title: r.title, author: r.author, cover: r.cover } });
-  };
-  const submit = () => { if (link) void subscribe(curatedInputForLink(q.trim())); else setOpen(true); };
+  const { history, back, go } = useStore(useShallow((s) => ({ history: s.history, back: s.back, go: s.go })));
   return (
     <div className="discover-top">
       <PageHeading title={t("发现")}>
@@ -137,38 +88,19 @@ export function TopBar() {
         </button>
       </PageHeading>
       <div className="topbar">
-      {history.length > 0 && <button className="heading-tool" onClick={back} aria-label={t("返回")}><ChevronLeft size={22} /></button>}
-      <div className="search-wrap">
-        <div className={`top-search ${open ? "focus" : ""}`}>
-          {link ? <Link2 size={20} /> : <BrandGlyph name="search" size={21} />}
-          <input value={q} type="search" enterKeyHint={link ? "go" : "search"} placeholder={t("搜节目或粘贴链接")} spellCheck={false} autoCapitalize="off" autoCorrect="off"
-            onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 150)}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") submit(); if (e.key === "Escape") { setQ(""); (e.target as HTMLInputElement).blur(); } }} />
-          {searching || adding ? <Loader2 size={14} className="spin" /> : (
-            <>
-              {q && (
-                <button type="button" className="search-clear-btn" aria-label={t("清除搜索")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setQ("")}>
-                  <X size={14} aria-hidden />
-                </button>
-              )}
-              {link && <button className="link-btn" onMouseDown={(e) => e.preventDefault()} onClick={submit}>{t("添加")}</button>}
-            </>
-          )}
-        </div>
-        {open && (results || error) && (
-          <div className="search-drop" onMouseDown={(event) => event.preventDefault()}>
-            {error ? <p className="drop-empty error-text" role="status">{error}</p>
-              : results?.length === 0 ? <div className="drop-empty"><SearchArt /><p className="muted small">{t("没有找到，换个关键词试试")}</p></div>
-              : results?.map((result) => <SubscriptionResult key={result.feedUrl} result={result} adding={adding}
-                subscribed={!!findSubscribedShow(result, shows)}
-                onOpen={() => openResult(result)}
-                onSubscribe={() => void subscribe(result.feedUrl, result.title)} />)}
-          </div>
-        )}
-      </div>
+        {history.length > 0 && <button className="heading-tool" onClick={back} aria-label={t("返回")}><ChevronLeft size={22} /></button>}
+        <button
+          type="button"
+          className="top-search top-search-trigger"
+          aria-label={t("搜节目、YouTube 频道或粘贴链接")}
+          onClick={() => {
+            selectionFeedback();
+            go({ kind: "search" });
+          }}
+        >
+          <BrandGlyph name="search" size={20} />
+          <span className="top-search-placeholder">{t("搜节目、YouTube 频道或粘贴链接")}</span>
+        </button>
       </div>
     </div>
   );

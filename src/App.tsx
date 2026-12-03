@@ -24,6 +24,7 @@ import { AddDialog, Toast, TopBar } from "./components/Chrome";
 import { MobileBack } from "./components/MobileBack";
 import { LibraryView } from "./components/MobileNav";
 import { DiscoverView, DownloadsView, EpisodeQuickSheet, LatestView, RecentView, ShowView, ChannelView, firstRunSetup } from "./components/Lists";
+import { SearchView } from "./components/SearchView";
 import { startOffline } from "./lib/offline";
 import { startNowPlaying } from "./lib/nowplaying";
 import { loadFavorites, loadQueue } from "./lib/library";
@@ -302,11 +303,12 @@ export default function App() {
       <main className="main">
         <div key={viewKey} className="m-view-stage">
           <ViewBoundary key={viewKey}>
-            {view.kind === "discover" ? <TopBar /> : !["latest", "episode", "library", "show"].includes(view.kind) && <MobileBack />}
+            {view.kind === "discover" ? <TopBar /> : !["latest", "episode", "library", "show", "search"].includes(view.kind) && <MobileBack />}
             {view.kind === "latest" && <LatestView />}
             {view.kind === "recent" && <RecentView savedFirst={view.saved} />}
             {view.kind === "stats" && <StatsView />}
-            {view.kind === "discover" && <DiscoverView />}
+            {view.kind === "discover" && <DiscoverView initialTopic={view.topic} />}
+            {view.kind === "search" && <SearchView initialQuery={view.query} initialSubmitted={view.submitted} initialScope={view.scope} />}
             {view.kind === "downloads" && <DownloadsView />}
             {view.kind === "notes" && <NotesView />}
             {view.kind === "research" && <ResearchView />}

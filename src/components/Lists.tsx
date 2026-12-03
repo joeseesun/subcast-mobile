@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, ArrowUpDown, BookOpen, Check, CheckCheck, ChevronDown, ChevronRight, ListMusic, ListPlus, ListStart, Loader2, Play, Plus, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowDownToLine, ArrowUpDown, BookOpen, Check, CheckCheck, ChevronRight, ListMusic, ListPlus, ListStart, Loader2, Play, Plus, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { bytes, cancelDownload, clearDownloads, downloadEpisode, removeDownload, useOffline } from "../lib/offline";
 import { api, errorText, type Episode, type Show, type ShowHit } from "../lib/api";
 import { date, duration, monthLabel } from "../lib/format";
@@ -345,7 +345,7 @@ function SubscribedStrip() {
       </button>)}
       <button className="sub-tile sub-tile-add" onClick={() => {
         selectionFeedback();
-        useStore.setState({ addOpen: true, addTab: "search" });
+        go({ kind: "search" });
       }} aria-label={t("添加节目")}>
         <span className="sub-cover"><span className="sub-add-box"><Plus size={22} aria-hidden /></span></span>
         <span className="sub-name">{t("添加节目")}</span>
@@ -408,11 +408,11 @@ export function LatestView() {
         <div className="heading-tools">
           <button className="heading-tool" onClick={() => {
             selectionFeedback();
-            useStore.setState({ addOpen: true, addTab: "search" });
+            go({ kind: "search" });
           }} aria-label={t("添加节目")}><BrandGlyph name="plus" /></button>
           <button className="heading-tool" onClick={() => {
-            flushSync(() => useStore.setState({ view: { kind: "discover" }, history: [] }));
-            document.querySelector<HTMLInputElement>(".top-search input")?.focus();
+            selectionFeedback();
+            go({ kind: "search" });
           }} aria-label={t("搜索节目")}><BrandGlyph name="search" /></button>
         </div>
       </PageHeading>
@@ -808,15 +808,40 @@ function CreatorRow({ pick, subscribed, busy, onOpen, onSubscribe, onHide }: {
 }
 
 function TopicChips({ topics, setTopics }: { topics: Topic[]; setTopics: (t: Topic[]) => void }) {
-  const [open, setOpen] = useState(false);
-  return <><button className="topic-filter" onClick={() => setOpen(true)} aria-haspopup="dialog">
-    <BrandGlyph name="filter" size={20} />{topics.length ? topics.map((x) => t(x)).join(" · ") : t("全部话题")}<ChevronDown size={16} />
-  </button>{open && <MobileSheet title={t("筛选话题")} doneLabel={t("完成")} onClose={() => setOpen(false)}>
-    <button aria-pressed={!topics.length} onClick={() => setTopics([])}>{t("全部")}{!topics.length && <Check className="row-check" />}</button>
-    {TOPICS.map((x) => <button key={x} aria-pressed={topics.includes(x)} onClick={() => {
-      selectionFeedback(); setTopics(topics.includes(x) ? topics.filter((y) => y !== x) : [...topics, x]);
-    }}>{t(x)}{topics.includes(x) && <Check className="row-check" />}</button>)}
-  </MobileSheet>}</>;
+  return (
+    <div className="discover-topic-strip" role="tablist" aria-label={t("筛选话题")}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={!topics.length}
+        className={`discover-topic-pill ${!topics.length ? "on" : ""}`}
+        onClick={() => {
+          selectionFeedback();
+          setTopics([]);
+        }}
+      >
+        {t("全部")}
+      </button>
+      {TOPICS.map((x) => {
+        const active = topics.includes(x);
+        return (
+          <button
+            key={x}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            className={`discover-topic-pill ${active ? "on" : ""}`}
+            onClick={() => {
+              selectionFeedback();
+              setTopics(active ? [] : [x]);
+            }}
+          >
+            {t(x)}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 const visible = (topics: Topic[]) => PICKS.filter((p) => !topics.length || p.topics.some((x) => topics.includes(x)));
@@ -837,10 +862,13 @@ export async function firstRunSetup() {
   useStore.setState({ settingUp: false });
 }
 
-export function DiscoverView() {
+export function DiscoverView({ initialTopic }: { initialTopic?: Topic }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
   const [adding, setAdding] = useState<string | null>(null);
-  const [topics, setTopics] = useState<Topic[]>([]);
+  const [topics, setTopics] = useState<Topic[]>(() => (initialTopic ? [initialTopic] : []));
+  useEffect(() => {
+    setTopics(initialTopic ? [initialTopic] : []);
+  }, [initialTopic]);
   const bannerHidden = useStore((s) => s.settings.homeBannerHidden);
   const showBanner = !bannerHidden;
   const subscribed = (p: Pick) => isSubscribed(p, shows);
@@ -850,7 +878,11 @@ export function DiscoverView() {
     try {
       const r = await api.addSubscription(input, { title });
       await reloadShows();
-      if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name: title })); go({ kind: "show", id: r.show.id }); }
+      if (r.show) {
+        selectionFeedback();
+        scheduleAutoSync();
+        notify(t("已订阅「{name}」", { name: title }));
+      }
     } catch (err) { notify(errorText(err)); } finally { setAdding(null); }
   };
   const subBtn = (input: string, title: string, done: boolean) => done
@@ -870,11 +902,13 @@ export function DiscoverView() {
 }
 
 /** A channel before subscribing: what it is, its latest episodes (playable), and one clear subscribe button. */
-export function ChannelView({ input, meta }: { input: string; meta?: { title?: string; author?: string; cover?: string } }) {
+export function ChannelView({ input, meta }: { input: string; meta?: { title?: string; author?: string; cover?: string; genre?: string; episodes?: number } }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
   const [data, setData] = useState<{ show: Show; episodes: Episode[] } | null>(null);
   const [error, setError] = useState<"trust" | "network" | null>(null);
   const [busy, setBusy] = useState(false);
+  const [descExpanded, setDescExpanded] = useState(false);
+  const [epQuery, setEpQuery] = useState("");
   const pick = PICKS.find((p) => sameFeed(p.input, input));
   const sub = shows.find((s) => sameFeed(s.feedUrl, input) || (data && (s.id === data.show.id || sameFeed(s.feedUrl, data.show.feedUrl))) || (pick?.deep && sameFeed(s.feedUrl, pick.input)));
   const names = useShowName(data?.show.title ?? pick?.title ?? meta?.title ?? "");
@@ -883,7 +917,7 @@ export function ChannelView({ input, meta }: { input: string; meta?: { title?: s
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
-    setData(null); setError(null);
+    setData(null); setError(null); setDescExpanded(false); setEpQuery("");
     // Stale-while-revalidate: show the saved copy at once, refresh from the network if it is older than 30 minutes.
     api.cachedShow(input).then((cached) => {
       if (!live) return;
@@ -906,21 +940,45 @@ export function ChannelView({ input, meta }: { input: string; meta?: { title?: s
   const art = pick?.cover ? { src: pick.cover, video: false } : data ? showArt(data.show) : meta?.cover ? { src: meta.cover, video: false } : { src: undefined, video: false };
   const cover = art.src;
 
-  const desc = pick ? t(pick.intro) : (data?.show.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 300);
+  const rawDesc = pick ? t(pick.intro) : (data?.show.description ?? "").replace(/<[^>]+>/g, "").trim();
+  const desc = descExpanded ? rawDesc.slice(0, 1200) : rawDesc.slice(0, 300);
+  const longDesc = rawDesc.length > 96;
+  const epCount = data?.episodes.length ?? meta?.episodes;
+  const qNorm = epQuery.trim().toLowerCase();
+  const filteredEps = useMemo(() => {
+    if (!shownCh || !qNorm) return shownCh;
+    return shownCh.filter((ep) =>
+      ep.title.toLowerCase().includes(qNorm)
+      || (ep.notes?.toLowerCase().includes(qNorm) ?? false)
+    );
+  }, [shownCh, qNorm]);
+  const byline = pick?.deep
+    ? t("乔木精读 · 中文标题、精读长文与原文文稿")
+    : [pick?.by ?? data?.show.author ?? meta?.author, meta?.genre && meta.genre !== "Podcasts" ? meta.genre : ""].filter(Boolean).join(" · ") || t("频道");
+
   return (
     <div className="page show-page">
       <div className={`show-head ${art.video ? "video-art" : ""}`} style={cover ? { "--cover": `url("${cover}")` } as React.CSSProperties : undefined}>
         {cover ? <img src={cover} alt="" onError={ytFallback} /> : <div className="cover-fallback" />}
         <div className="show-info">
-          <p className="meta-line">{pick?.deep ? t("乔木精读 · 中文标题、精读长文与原文文稿") : pick?.by ?? data?.show.author ?? meta?.author ?? t("频道")}</p>
+          <p className="meta-line">{byline}</p>
           <h1 className="show-title-h">{pick ? pickName(pick) : names.zh ?? names.orig}</h1>
           {(pick ? isChineseUi() && pick.zh !== pick.title : names.zh) && <span className="orig-line clamp1">{pick?.title ?? data?.show.title ?? meta?.title}</span>}
-          {desc && <p className="show-desc clamp3">{desc}</p>}
+          {desc && (
+            <>
+              <p className={`show-desc ${descExpanded ? "" : "clamp3"}`}>{desc}</p>
+              {longDesc && (
+                <button type="button" className="link-btn small desc-disclosure" onClick={() => setDescExpanded((v) => !v)}>
+                  {descExpanded ? t("收起") : t("展开")}
+                </button>
+              )}
+            </>
+          )}
           <div className="row-actions">
             {sub
               ? <button className="btn sm" onClick={() => go({ kind: "show", id: sub.id })}><Check size={13} /> {t("已订阅 · 查看")}</button>
               : <button className="btn primary" onClick={subscribe} disabled={busy}>{busy ? <Loader2 size={14} className="spin" /> : <Plus size={15} />} {t("订阅")}</button>}
-            {data && <span className="muted small">{t("{n} 期节目", { n: data.episodes.length })}{refreshing ? ` · ${t("正在更新…")}` : ""}</span>}
+            {epCount != null && <span className="muted small">{t("{n} 期节目", { n: epCount })}{refreshing ? ` · ${t("正在更新…")}` : ""}</span>}
           </div>
         </div>
       </div>
@@ -932,8 +990,27 @@ export function ChannelView({ input, meta }: { input: string; meta?: { title?: s
           {error === "trust" && <button className="link-btn" onClick={() => useStore.getState().openSettings("general")}>{t("网络设置")}</button>}
         </div>
       </div> : <>
+        {(data?.episodes.length ?? 0) > 8 && (
+          <div className="channel-filter-bar">
+            <label className="channel-filter-input">
+              <BrandGlyph name="search" size={16} />
+              <input
+                type="search"
+                value={epQuery}
+                onChange={(e) => setEpQuery(e.target.value)}
+                placeholder={t("筛选节目单集…")}
+                enterKeyHint="search"
+              />
+              {epQuery && (
+                <button type="button" className="search-clear-btn" aria-label={t("清除搜索")} onClick={() => setEpQuery("")}>
+                  <X size={13} aria-hidden />
+                </button>
+              )}
+            </label>
+          </div>
+        )}
         <MonthFilter episodes={data?.episodes ?? null} month={month} onChange={setMonth} />
-        <EpisodeList episodes={shownCh} showShow={false} />
+        <EpisodeList episodes={filteredEps} showShow={false} grouped={!qNorm} />
       </>}
     </div>
   );

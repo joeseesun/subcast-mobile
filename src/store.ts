@@ -6,6 +6,8 @@ import { IS_ANDROID, IS_MAC, setLang, t } from "./lib/i18n";
 import { STORE } from "./lib/edition";
 import { isSaved } from "./lib/offline";
 import { episodeForPlayback, type PlaybackEpisode } from "./lib/playbackMode";
+import type { Topic } from "./lib/picks";
+import type { SearchScope } from "./lib/searchShows";
 
 function isEpisodeDone(e: Episode): boolean {
   if (e.watchedOverride === "done") return true;
@@ -48,13 +50,14 @@ export interface ShowFinder {
   month: string | null;
 }
 
-export type ChannelPreviewMeta = { title?: string; author?: string; cover?: string };
+export type ChannelPreviewMeta = { title?: string; author?: string; cover?: string; genre?: string; episodes?: number };
 
 export type View =
   | { kind: "latest" }
   | { kind: "recent"; saved?: boolean }
   | { kind: "stats" }
-  | { kind: "discover" }
+  | { kind: "discover"; topic?: Topic }
+  | { kind: "search"; query?: string; submitted?: boolean; scope?: SearchScope }
   | { kind: "downloads" }
   | { kind: "notes" }
   | { kind: "research" }

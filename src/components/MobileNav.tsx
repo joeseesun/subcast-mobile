@@ -55,7 +55,7 @@ function shortSpan(secs: number) {
 }
 
 export function LibraryView() {
-  const { set, go, openSettings } = useStore(useShallow((s) => ({ set: s.set, go: s.go, openSettings: s.openSettings })));
+  const { go, openSettings } = useStore(useShallow((s) => ({ go: s.go, openSettings: s.openSettings })));
   const { saved, queued, setQueueOpen } = useLibrary(useShallow((state) => ({
     saved: state.favorites.length,
     queued: state.queue.length,
@@ -145,7 +145,7 @@ export function LibraryView() {
     )}
     <div className="module-head">
       <h2 className="module-title">{t("订阅节目")}</h2>
-      <button className="link-btn" onClick={() => set({ addOpen: true, addTab: "search" })}><BrandGlyph name="plus" size={20} />{t("添加")}</button>
+      <button className="link-btn" onClick={() => { selectionFeedback(); go({ kind: "search" }); }}><BrandGlyph name="plus" size={20} />{t("添加")}</button>
     </div>
     <LibraryShows />
   </div>;

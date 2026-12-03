@@ -1367,7 +1367,7 @@ pub async fn search_podcasts(term: &str, country: &str) -> Result<Vec<SearchResu
 }
 
 async fn search_youtube_channels(term: &str) -> Result<Vec<SearchResult>> {
-    const MAX: usize = 3;
+    const MAX: usize = 8;
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAg%253D%253D", urlencoding::encode(term));
     let mut found = Vec::new();
     for attempt in 0..3 {
