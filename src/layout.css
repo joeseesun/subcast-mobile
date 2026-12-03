@@ -879,24 +879,39 @@
 
 /* Floating mini-player: aligned floating warm paper capsule, unboxed clean play toggle */
 .m-app .mini {
-  left: calc(14px + var(--safe-left)) !important; right: calc(14px + var(--safe-right)) !important;
+  left: calc(12px + var(--safe-left)) !important; right: calc(12px + var(--safe-right)) !important;
   bottom: calc(var(--nav-h) + var(--safe-bottom) + 10px) !important;
-  padding: 8px 10px 8px 10px; gap: 10px;
-  border-radius: 16px;
+  width: auto !important; max-width: 500px; margin-inline: auto; box-sizing: border-box;
+  padding: 6px 6px 6px 9px; gap: 4px; min-height: 58px;
+  border-radius: 18px;
   background: color-mix(in srgb, var(--panel) 95%, transparent);
   border: 1px solid var(--line);
   box-shadow: 0 8px 24px -12px rgba(24, 14, 8, .22), 0 1px 2px rgba(0, 0, 0, .04);
 }
 .m-app.m-full .mini { bottom: calc(var(--safe-bottom) + 10px) !important; }
-.m-app .mini .mini-cover { width: 40px; height: 40px; border-radius: 9px; }
-.m-app .mini .ep-name { font-size: 14px; font-weight: 600; color: var(--text); }
-.m-app .mini .meta-line { font-size: 12px; color: var(--muted); }
-.m-app .mini .mini-progress { height: 2px; margin-top: 4px; background: var(--line); }
+.m-app .mini .mini-open { flex: 1 1 auto; min-width: 0; overflow: hidden; min-height: 46px; }
+.m-app .mini .mini-cover { flex: none; width: 40px; height: 40px; border-radius: 10px; }
+.m-app .mini .mini-cover-empty { display: grid; place-items: center; background: var(--soft); color: var(--muted); }
+.m-app .mini .mini-meta { min-width: 0; overflow: hidden; gap: 2px; }
+.m-app .mini .ep-name {
+  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-wrap: nowrap;
+  line-height: 1.3; font-size: 14px; font-weight: 600; color: var(--text);
+}
+.m-app .mini .meta-line {
+  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  line-height: 1.25; font-size: 12px; color: var(--muted);
+}
+.m-app .mini .mini-progress {
+  height: 2px; margin-top: 3px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
 .m-app .mini .play-btn {
-  width: 36px; height: 36px; min-width: 36px; min-height: 36px;
+  order: unset; margin-inline-start: 0; flex: none;
+  width: 42px; height: 46px; min-width: 42px; min-height: 46px;
   background: transparent; color: var(--text); border-radius: 50%;
 }
 .m-app .mini .play-btn:active { background: var(--soft); }
+.m-app .mini .mini-queue-btn { flex: none; width: 38px; height: 46px; }
 
 /* Web Settings (Android): open warm paper canvas + hairline rows matching iOS aesthetic */
 .modal-back:has(.settings-modal) { background: var(--bg); }
