@@ -6,7 +6,7 @@ The iOS / Android build of SubCast (desktop: `../subcast`). Read README.md first
   Interface text goes through `t("中文")` with translations in `src/locales/{en,ja,zh-TW}.ts`.
 - **Git**: short branch → PR → merge commit; never push to `main`.
 - **Shipping** is a store build (TestFlight / Play or a signed APK). There is no updater and no interface hot update.
-  TestFlight: `scripts/testflight.sh <build-number> [whats-new-zh] [whats-new-en]` (bump the build number every upload; **NEVER bump `CFBundleShortVersionString` for TestFlight** — keep it pinned to the already-approved `1.0.0` so external `公开测试` avoids Apple Beta App Review, while Android keeps bumping `version` for self-updates; key and IDs live in `~/.appstoreconnect/`, never in the repo). Default behavior distributes to BOTH the internal
+  TestFlight: `scripts/testflight.sh <build-number> [whats-new-zh] [whats-new-en]` (bump the build number every upload; **NEVER bump `CFBundleShortVersionString` for TestFlight** — keep it pinned to the open, already-approved `1.0.2` train (`1.0.0` is live on the App Store and closed) so external `公开测试` avoids Apple Beta App Review, while Android keeps bumping `version` for self-updates; key and IDs live in `~/.appstoreconnect/`, never in the repo). Default behavior distributes to BOTH the internal
   group `内部测试` (automatic) and the external group `公开测试` via `scripts/testflight-external.mjs` (pass
   `SKIP_EXTERNAL=1` only when explicitly skipping external testing).
 - **Phones have no local ASR, no yt-dlp, no local AI agents.** Transcription is cloud only (`cloud.rs`); YouTube
