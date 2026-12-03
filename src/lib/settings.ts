@@ -63,6 +63,8 @@ export interface Settings {
   showSkips?: Record<string, { intro?: number; outro?: number }>;
   skipForward?: number;
   autoNext?: boolean;
+  /** Prefer audio for newly loaded episodes, without changing manual choices for the current episode. */
+  audioOnlyByDefault: boolean;
   /** Transcript-aware silence trimming & vocal boost during playback, plus auto-cleaning cached audio on finish. */
   voiceBoost?: boolean;
   autoCacheClean?: boolean;
@@ -244,6 +246,7 @@ export const DEFAULTS: Settings = {
   videoCaptions: true,
   subtitleMode: "bilingual",
   playbackRate: 1,
+  audioOnlyByDefault: false,
   asrEngine: "deepseek",
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   ttsEngine: "",

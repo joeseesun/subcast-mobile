@@ -1,4 +1,5 @@
 import { STORE } from "../lib/edition";
+import { canPlayEpisodeAudio, episodeForPlayback } from "../lib/playbackMode";
 import { BrandGlyph } from "./BrandGlyph";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { selectionFeedback } from "../lib/feedback";
@@ -41,7 +42,7 @@ import { QuotesPanel } from "./QuotesPanel";
 import { Controls, playSoon, seekEpisode, toggleTheater } from "./Players";
 import { chapterAt, generateChaptersForEpisode, loadAiChapters, parseChapters, stopAiChapters, useAiChapters, type Chapter } from "../lib/chapters";
 import { VideoSlot } from "./VideoDock";
-import { bytes, cancelDownload, downloadEpisode, isSaved, removeDownload, useOffline } from "../lib/offline";
+import { bytes, cancelDownload, downloadEpisode, removeDownload, useOffline } from "../lib/offline";
 import { addToQueue, playNextInQueue, toggleFavorite, useLibrary } from "../lib/library";
 import { markWatched, useEpisodeWatch } from "../lib/watched";
 import { formatSleepCountdown, useSleepTimer } from "../lib/sleepTimer";
@@ -271,17 +272,14 @@ export function EpisodeView({ id }: { id: string }) {
   const { load } = useStore(useShallow((s) => ({ load: s.load })));
   const [ep, setEp] = useState<Episode | null>(null);
   const [tab, setTab] = useState<Tab>("transcript");
-  const [startAudio, setStartAudio] = useState(false);
 
   useEffect(() => {
     let active = true;
     api.getEpisode(id).then(async (e) => {
       if (!active || !e) return;
-      const offline = !!e.videoId && !navigator.onLine && isSaved(e.id);
-      setStartAudio(offline || (STORE && IS_MAC && !!e.audioUrl));
       setEp(e);
       const s = useStore.getState();
-      if (s.current?.id !== e.id && ((!s.playing && !s.loadingSince) || s.playWhenReady === e.id)) load(offline ? { ...e, videoId: undefined } : e);
+      if (s.current?.id !== e.id && ((!s.playing && !s.loadingSince) || s.playWhenReady === e.id)) load(e);
       // A known video can start buffering immediately while the publisher's detail page supplies its audio.
       if (e.transcriptType === "qiaomu" && !e.audioUrl) {
         try {
@@ -295,7 +293,7 @@ export function EpisodeView({ id }: { id: string }) {
       const current = useStore.getState().current;
       if (current?.id === e.id && !current.audioUrl && e.audioUrl) {
         // The store edition switches to the audio that just arrived rather than staying on the video sheet.
-        const toAudio = STORE && IS_MAC && !!current.videoId;
+        const toAudio = STORE && IS_MAC && !!current.videoId && !current.explicitVideo;
         const s = useStore.getState();
         const resume = toAudio && (s.playing || !!s.loadingSince || s.playWhenReady === e.id);
         useStore.setState(toAudio
@@ -308,7 +306,7 @@ export function EpisodeView({ id }: { id: string }) {
   }, [id]);
 
   if (!ep) return <SkeletonEpisode />;
-  return <EpisodeBody ep={ep} tab={tab} setTab={setTab} startAudio={startAudio} />;
+  return <EpisodeBody ep={ep} tab={tab} setTab={setTab} />;
 }
 
 /** Chapter times in show notes ("00:00 开场", "1:02:30") become buttons that seek; links open in the browser. */
@@ -538,7 +536,7 @@ function ReaderProgress() {
   return <span className="reader-progress" aria-hidden><i style={{ width: `${pct}%` }} /></span>;
 }
 
-function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; setTab: (t: Tab) => void; startAudio: boolean }) {
+function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: Tab) => void }) {
   // Feeds sometimes mark a deep-read that isn't there: then the tab goes away.
   const [noDeep, setNoDeep] = useState<string | null>(null);
   const { current, load } = useStore(useShallow((s) => ({ current: s.current, load: s.load })));
@@ -590,10 +588,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     if (short && (ep.videoId || ep.link?.includes("xiaoyuzhoufm.com/episode/"))) void api.fullNotes(ep.id).then((n) => n && setFullNotes(n)).catch(() => {});
   }, [ep.id]);
   const notes = notesText(fullNotes ?? ep.notes);
-  // Video first; the audio file is the fallback (and a choice, for listening without the picture).
-  const audioMode = isCurrent ? !current.videoId : startAudio;
   const saved = useOffline((s) => !!s.saved[ep.id]);
-  const both = !!ep.videoId && (!!ep.audioUrl || saved);
+  const preferAudio = useStore((s) => s.settings.audioOnlyByDefault);
+  const both = !!ep.videoId && canPlayEpisodeAudio(ep, saved, !STORE && !IS_MAC);
+  const audioMode = isCurrent ? !current.videoId
+    : !ep.videoId || (both && (preferAudio || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl)));
   const showVideo = !!ep.videoId && !audioMode;
   // Only the reader's own drag folds the player; the transcript following playback scrolls by itself and must not.
   const onListDrag = (e: React.TouchEvent<HTMLElement>) => {
@@ -614,14 +613,14 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     return () => { landscape.removeEventListener("change", apply); if (useStore.getState().theater) toggleTheater(false); };
   }, [showVideo, isCurrent]);
   const startPlayback = () => {
-    if (!isCurrent) load(audioMode ? { ...ep, videoId: undefined } : ep);
+    if (!isCurrent) load(ep);
     playSoon(ep.id);
   };
   const switchTo = (audio: boolean) => {
     const s = useStore.getState();
     const time = isCurrent ? s.time : ep.progress;
     const resume = isCurrent && (s.playing || !!s.loadingSince || s.playWhenReady === ep.id);
-    s.set({ current: { ...ep, videoId: audio ? undefined : ep.videoId, progress: time }, time,
+    s.set({ current: episodeForPlayback({ ...ep, progress: time }, audio ? "audio" : "video", saved, !STORE && !IS_MAC, true), time,
       bufferedUntil: 0, length: isCurrent ? s.length : ep.duration || 0, player: null, playing: false,
       playWhenReady: resume ? ep.id : null, loadingSince: resume ? Date.now() : null });
   };

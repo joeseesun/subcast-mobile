@@ -4,6 +4,8 @@ import { api, setThinkingModeGetter, type Episode, type Show } from "./lib/api";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
 import { IS_ANDROID, IS_MAC, setLang, t } from "./lib/i18n";
 import { STORE } from "./lib/edition";
+import { isSaved } from "./lib/offline";
+import { episodeForPlayback, type PlaybackEpisode } from "./lib/playbackMode";
 
 function isEpisodeDone(e: Episode): boolean {
   if (e.watchedOverride === "done") return true;
@@ -86,7 +88,7 @@ interface State {
   view: View;
   history: View[];
   /** The episode loaded in the player (may differ from the one being viewed). */
-  current: Episode | null;
+  current: PlaybackEpisode | null;
   time: number;
   bufferedUntil: number;
   length: number;
@@ -234,12 +236,12 @@ export const useStore = create<State>((set, get) => ({
   load(ep) {
     const s = get();
     if (s.current?.id === ep.id) return;
-    // Store edition on iPhone: YouTube only plays in its own player sheet, so an episode that also has podcast audio
-    // plays that audio right here, with its subtitles; the video stays one tap away (音频/视频).
-    if (STORE && IS_MAC && ep.videoId && ep.audioUrl) ep = { ...ep, videoId: undefined };
+    const saved = isSaved(ep.id);
+    const preferAudio = s.settings.audioOnlyByDefault || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl);
+    const current = episodeForPlayback(ep, preferAudio ? "audio" : "video", saved, !STORE && !IS_MAC);
     const requested = s.playWhenReady === ep.id;
     set({
-      current: ep, bufferedUntil: 0, time: ep.progress || 0, length: ep.duration || 0, playing: false,
+      current, bufferedUntil: 0, time: ep.progress || 0, length: ep.duration || 0, playing: false,
       player: s.player?.episodeId === ep.id ? s.player : null,
       playWhenReady: requested ? ep.id : null, loadingSince: requested ? s.loadingSince : null,
     });

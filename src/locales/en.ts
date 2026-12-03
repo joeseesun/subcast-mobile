@@ -1,5 +1,10 @@
 // English interface text, keyed by the Simplified Chinese source. Run `npm run i18n` to find missing entries.
 const dict: Record<string, string> = {
+  "默认仅音频": "Audio only by default",
+  "新播放的节目优先使用音频，可在单集播放页切回视频。": "Prefer audio for new episodes. You can switch back to video on the episode page.",
+  "这集暂时取不到音轨，可以切回视频": "The audio track is unavailable for this episode. You can switch back to video.",
+  "获取音轨超时": "Audio track request timed out",
+
   "清除筛选": "Clear filters",
   "搜索失败": "Search failed",
   "筛选单集": "Filter episodes",

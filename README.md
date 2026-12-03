@@ -53,6 +53,10 @@ Understand overseas podcasts and YouTube on your phone: bilingual subtitles, dee
 | 界面 | 侧栏 + 三栏 | 底部标签栏；单集页上方播放器，下方「字幕 / 精读 / 导读 / 问答 / 简介」 |
 | 更新 | 自动更新 + 界面热更新 | 走应用商店 / TestFlight，没有热更新 |
 
+### 仅音频播放
+
+在「设置 → 播放 → 默认仅音频」开启后，新打开的节目会优先使用音频。可在单集播放页切换回视频，不会改动全局设置。优先使用已缓存的音频或节目本身提供的音频；非商店版 Android 也可以尝试播放 YouTube 的独立音轨，取不到时可以切回视频。
+
 ## 安装到手机
 
 ### 准备
@@ -139,6 +143,8 @@ src-tauri/gen/apple, android   Xcode / Gradle 工程
 ```
 
 - 改完跑这三项检查：`npx tsc --noEmit -p .`、`npm run i18n -- --strict`、`cd src-tauri && cargo test --lib`。
+- 播放模式回归测试（Node 22.18+）：`npx playwright-core install chromium` 后运行 `npm run test:playback`。
+- 设置滚动回归测试：安装 Chromium 后运行 `npm run test:settings-scroll`，覆盖手机竖屏、短屏和横屏的触摸滚动。
 - 新增界面文字写成 `t("中文")`，再到 `src/locales/{en,ja,zh-TW}.ts` 补翻译。
 - 新增 Tauri 命令要改四处：Rust 函数、`invoke_handler`、`src-tauri/build.rs` 的 COMMANDS、`capabilities/default.json`。
 - 常见的坑（WebView、iOS 全屏、Android 安全区等）写在 [AGENTS.md](AGENTS.md) 里，用 AI 编程工具改代码时它也会先读这个文件。

@@ -1142,6 +1142,12 @@ async fn youtube_stream(app: AppHandle, state: State<'_, AppState>, video_id: St
     if cfg!(feature = "store") { return Err("这个版本只用 YouTube 官方播放器播放视频".into()); }
     asr::streams::init(&state.data);
     let mode = mode.unwrap_or_else(|| if cfg!(target_os = "ios") { "native-hls".into() } else { "mp4".into() });
+    if mode == "audio" {
+        let streams = tokio::time::timeout(std::time::Duration::from_secs(18), youtube::streams(&video_id, youtube::StreamUse::Audio)).await
+            .map_err(|_| "获取音轨超时".to_string())?.map_err(e)?;
+        let audio = streams.audio.ok_or("YouTube 没有给出这个视频的音频地址")?;
+        return Ok(VideoStream { url: hlsproxy::proxied(&audio, &streams.ua, true).await.map_err(e)?, kind: "mp4" });
+    }
     let key = format!("{video_id}|{mode}");
     let _ = app.emit("yt-stream", json!({ "videoId": video_id, "stage": "resolve", "progress": 0.0 }));
     // A direct address may require the issuing client's User-Agent or the user's in-app proxy.

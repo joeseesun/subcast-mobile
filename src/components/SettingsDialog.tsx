@@ -192,11 +192,17 @@ export function SettingsDialog() {
 }
 
 function PlaybackSettings() {
-  const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
+  const { settings, saveSettings, notify } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, notify: s.notify })));
   const save = (patch: Partial<Settings>) => void saveSettings(patch);
   const speedOptions = [...new Set([...RATES, settings.playbackRate])].sort((a, b) => a - b).map((rate) => [rate, `${rate}×`] as const);
   const seconds = (current: number) => [...new Set([5, 10, 15, 30, 45, 60, current])].sort((a, b) => a - b).map((n) => [n, t("{n} 秒", { n })] as const);
   return <>
+    <SettingGroup title={t("播放方式")}>
+      <SettingsSwitch label={t("默认仅音频")} value={settings.audioOnlyByDefault} onChange={(audioOnlyByDefault) => {
+        void saveSettings({ audioOnlyByDefault }).catch((error) => notify(errorText(error)));
+      }} />
+      <p className="muted">{t("新播放的节目优先使用音频，可在单集播放页切回视频。")}</p>
+    </SettingGroup>
     <SettingGroup title={t("播放控制")}>
       <SettingSelect label={t("播放速度")} options={speedOptions} value={settings.playbackRate} onChange={(rate) => {
         useStore.getState().player?.setRate(rate);

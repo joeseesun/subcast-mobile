@@ -24,6 +24,7 @@ import { useJobs } from "../lib/jobs";
 import { buildCues, type Cue } from "./EpisodeView";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { STORE } from "../lib/edition";
+import { type PlaybackEpisode } from "../lib/playbackMode";
 
 const SAVE_EVERY = 5;
 /** Starts an episode as soon as its player exists: right away when it does, or when it appears (a YouTube
@@ -172,7 +173,59 @@ function mediaHandle(el: HTMLMediaElement, episodeId: string) {
 /** The audio element lives at the app root so playback continues while browsing. */
 export function AudioEngine() {
   const current = useStore((s) => s.current);
-  return current && !current.videoId ? <EpisodeAudio key={current.id} audio={current} /> : null;
+  return current && !current.videoId ? <SelectedAudio key={current.id} audio={current} /> : null;
+}
+
+function SelectedAudio({ audio }: { audio: PlaybackEpisode }) {
+  const saved = useOffline((s) => !!s.saved[audio.id]);
+  const pending = useStore((s) => s.playWhenReady === audio.id);
+  const videoId = audio.audioOnlyVideoId;
+  const needsYouTube = !!videoId && !saved && !audio.audioUrl;
+  // Once resolution starts, an arriving download or publisher URL must not unmount
+  // the player and lose the current play request. Reconsider sources on explicit retry.
+  const [pinned, setPinned] = useState(false);
+  useEffect(() => { if (pending && needsYouTube) setPinned(true); }, [pending, needsYouTube]);
+  if (videoId && (pinned || needsYouTube)) {
+    return <YouTubeAudio key={videoId} audio={audio} videoId={videoId} onRetrySource={() => {
+      if (needsYouTube) return false;
+      setPinned(false);
+      return true;
+    }} />;
+  }
+  return <EpisodeAudio audio={audio} />;
+}
+
+function YouTubeAudio({ audio, videoId, onRetrySource }: { audio: Episode; videoId: string; onRetrySource: () => boolean }) {
+  const [attempt, setAttempt] = useState(0);
+  const [url, setUrl] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const pending = useStore((s) => s.playWhenReady === audio.id);
+  const [started, setStarted] = useState(false);
+  const loadingSince = useStore((s) => s.current?.id === audio.id ? s.loadingSince : null);
+  useEffect(() => { if (pending) setStarted(true); }, [pending]);
+  useEffect(() => {
+    if (!started || !loadingSince || failed) return;
+    // Include relay and decoder startup, not only the resolver request.
+    const timer = window.setTimeout(() => {
+      if (useStore.getState().loadingSince === loadingSince) setFailed(true);
+    }, Math.max(0, 30_000 - (Date.now() - loadingSince)));
+    return () => window.clearTimeout(timer);
+  }, [started, loadingSince, failed]);
+  useEffect(() => {
+    if (!started) return;
+    let active = true;
+    void api.youtubeAudio(videoId).then(({ url }) => {
+      if (active) setUrl(url);
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [videoId, attempt, started]);
+  if (failed) return <AudioFailed ep={audio} asked={!!loadingSince} reason={t("这集暂时取不到音轨，可以切回视频")} onRetry={() => {
+    if (onRetrySource()) return;
+    setUrl(undefined);
+    setFailed(false);
+    setAttempt((n) => n + 1);
+  }} />;
+  return url ? <WebAudio audio={audio} override={url} onFail={() => setFailed(true)} /> : null;
 }
 
 type AudioRoute = "system-local" | "system" | "system-relay" | "web" | "web-original" | "web-relay";

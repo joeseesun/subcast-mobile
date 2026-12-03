@@ -1,5 +1,10 @@
 // 繁體中文 interface text, keyed by the Simplified Chinese source. Generated with OpenCC (cn → twp) and hand-checked.
 const dict: Record<string, string> = {
+  "默认仅音频": "預設僅音訊",
+  "新播放的节目优先使用音频，可在单集播放页切回视频。": "新播放的節目優先使用音訊，可在單集播放頁切回影片。",
+  "这集暂时取不到音轨，可以切回视频": "這集暫時無法取得音軌，可以切回影片",
+  "获取音轨超时": "取得音軌逾時",
+
   "清除筛选": "清除篩選",
   "搜索失败": "搜尋失敗",
   "筛选单集": "篩選單集",
