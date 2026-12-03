@@ -104,11 +104,12 @@ async function findProcessedBuild(appId, buildVersion) {
     const build = data?.data?.[0];
     if (build) {
       const state = build.attributes?.processingState;
-      if (state === "VALID") return data;
-      if (state && state !== "PROCESSING") {
+      const hasBetaDetail = Boolean(build.relationships?.buildBetaDetail?.data?.id);
+      if (state === "VALID" && hasBetaDetail) return data;
+      if (state && state !== "VALID" && state !== "PROCESSING") {
         throw new Error(`Build ${buildVersion} finished processing in unexpected state: ${state}`);
       }
-      console.log(`Waiting for build ${buildVersion} processing (${state})...`);
+      console.log(`Waiting for build ${buildVersion} TestFlight details (${state || "PROCESSING"})...`);
     } else {
       console.log(`Waiting for build ${buildVersion} to appear in App Store Connect...`);
     }
@@ -177,12 +178,20 @@ async function main() {
   const attachedIds = new Set((build.relationships?.betaGroups?.data || []).map((g) => g.id));
   for (const group of targetGroups) {
     if (!attachedIds.has(group.id)) {
-      await asc(
-        "POST",
-        `/v1/betaGroups/${group.id}/relationships/builds`,
-        { data: [{ type: "builds", id: buildId }] },
-        [409],
-      );
+      for (let attempt = 1; ; attempt++) {
+        const res = await asc(
+          "POST",
+          `/v1/betaGroups/${group.id}/relationships/builds`,
+          { data: [{ type: "builds", id: buildId }] },
+          [404, 409],
+        );
+        if (res.status !== 404) break;
+        if (attempt >= 4) {
+          throw new Error(`ASC POST /v1/betaGroups/${group.id}/relationships/builds failed (404): ${JSON.stringify(res.data)}`);
+        }
+        console.log(`Build ${buildArg} not yet attachable to group ${group.id}, retrying (${attempt}/4)...`);
+        await sleep(5_000);
+      }
     }
   }
 

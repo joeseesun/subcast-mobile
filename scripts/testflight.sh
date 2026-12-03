@@ -13,12 +13,13 @@ source "$HOME/.appstoreconnect/subcast.env"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCHIVE="$ROOT/src-tauri/gen/apple/build/subcast-mobile_iOS.xcarchive"
 OPTS="$(mktemp -t subcast-export).plist"
-# Keep CFBundleShortVersionString pinned to the approved TestFlight version (1.0.0) so external 公开测试 avoids Beta App Review.
-TESTFLIGHT_VERSION="${TESTFLIGHT_VERSION:-1.0.0}"
+EXPORT_DIR="$(mktemp -d)"
+# Keep CFBundleShortVersionString pinned to the open, approved TestFlight train (1.0.2; 1.0.0 is already live on the App Store) so external 公开测试 avoids Beta App Review.
+TESTFLIGHT_VERSION="${TESTFLIGHT_VERSION:-1.0.2}"
 cd "$ROOT"
 ORIG_VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
 restore_version() {
-  rm -f "$OPTS"
+  rm -rf "$OPTS" "$EXPORT_DIR"
   node -e "const f='src-tauri/tauri.conf.json',c=require('./'+f);if(c.version!==process.argv[1]){c.version=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(c,null,2)+'\n')}" "$ORIG_VERSION"
 }
 trap restore_version EXIT
@@ -40,7 +41,7 @@ cat > "$OPTS" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>method</key><string>app-store-connect</string>
-  <key>destination</key><string>upload</string>
+  <key>destination</key><string>export</string>
   <key>teamID</key><string>BRCU3DPFH4</string>
   <key>signingStyle</key><string>manual</string>
   <key>signingCertificate</key><string>Apple Distribution</string>
@@ -50,9 +51,12 @@ cat > "$OPTS" <<PLIST
 </dict></plist>
 PLIST
 
-xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$(mktemp -d)" \
-  -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8" \
-  -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTS" -exportPath "$EXPORT_DIR"
+xcrun altool --upload-package "$EXPORT_DIR/SubCast.ipa" \
+  --api-key "$ASC_KEY_ID" \
+  --api-issuer "$ASC_ISSUER_ID" \
+  --p8-file-path "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8" \
+  --show-progress
 echo "Uploaded build $BUILD. It reaches 内部测试 automatically once Apple finishes processing."
 if [[ "${SKIP_EXTERNAL:-0}" != "1" ]]; then
   echo "Waiting for build $BUILD processing and submitting to external TestFlight (公开测试)..."
