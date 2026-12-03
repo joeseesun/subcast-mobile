@@ -1,5 +1,6 @@
 import { MobileBack } from "./MobileBack";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
+import { focusIfKeyboard } from "../lib/focus";
 import { selectionFeedback } from "../lib/feedback";
 import { usePullRefresh } from "../lib/usePullRefresh";
 import { playSoon, seekEpisode } from "./Players";
@@ -8,19 +9,21 @@ import { create } from "zustand";
 import { flushSync } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, BookOpen, Check, ChevronDown, ChevronRight, Loader2, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { bytes, clearDownloads, useOffline } from "../lib/offline";
+import { ArrowDownToLine, ArrowUpDown, BookOpen, Check, CheckCheck, ChevronDown, ChevronRight, ListMusic, ListPlus, ListStart, Loader2, Play, Plus, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { bytes, cancelDownload, clearDownloads, downloadEpisode, removeDownload, useOffline } from "../lib/offline";
 import { api, errorText, type Episode, type Show, type ShowHit } from "../lib/api";
 import { date, duration, monthLabel } from "../lib/format";
 import { PICKS, TOPICS, deepPickFor, isSubscribed, pickName, pickSub, sameFeed, showArt, showName, unboxYoutube, ytFallback, type Pick, type Topic } from "../lib/picks";
-import { isChineseUi, t } from "../lib/i18n";
+import { isChineseUi, lang, t } from "../lib/i18n";
 import { scheduleAutoSync } from "../lib/sync";
 import { useShowName, useZh } from "../lib/zh";
 import { useStore, type ShowFinder } from "../store";
 import { SkeletonFeed } from "./Skeleton";
 import { BookmarkArt, EmptyState, QuietArt, SearchArt, TrayArt } from "./Illustrations";
 import { availableEpisodeMonths, episodeMonth, episodeMonthLabel, MonthFilter, useMonthFilter } from "./MonthFilter";
-import { clearQueue, playAll, useLibrary } from "../lib/library";
+import { addToQueue, clearQueue, playAll, playNextInQueue, playSingle, toggleFavorite, useLibrary } from "../lib/library";
+import { isWatched, markShowAllWatched, markWatched, useEpisodeWatch } from "../lib/watched";
+import { STORE } from "../lib/edition";
 import { recommend, type Recommendation } from "../lib/recommend";
 import { BrandGlyph } from "./BrandGlyph";
 import { PageHeading } from "./PageHeading";
@@ -30,8 +33,8 @@ import listeningShell from "../assets/editorial/listening-shell.webp";
 // ---- episode rows -------------------------------------------------------------------------------
 
 function ShowName({ title }: { title?: string }) {
+  const { zh, orig } = useShowName(title ?? "");
   if (!title) return null;
-  const { zh, orig } = useShowName(title);
   return <span className="show-name">{zh ?? orig}</span>;
 }
 
@@ -49,21 +52,95 @@ function openAt(ep: Episode, time: number) {
   seekEpisode(ep, Math.max(0, time - 1));
 }
 
+const useEpisodeMenu = create<{ ep: Episode | null }>(() => ({ ep: null }));
+const openEpisodeMenu = (ep: Episode) => useEpisodeMenu.setState({ ep });
+
+export function EpisodeQuickSheet() {
+  const ep = useEpisodeMenu((s) => s.ep);
+  const fav = useLibrary((s) => (ep ? s.favorites.some((f) => f.id === ep.id) : false));
+  const queued = useLibrary((s) => (ep ? s.queue.some((q) => q.id === ep.id) : false));
+  const saved = useOffline((s) => (ep ? s.saved[ep.id] : undefined));
+  const progress = useOffline((s) => (ep ? s.active[ep.id] : undefined));
+  const fallbackEp: Episode = ep ?? { id: "", showId: "", guid: "", title: "", progress: 0, hasTranscript: false };
+  const watch = useEpisodeWatch(fallbackEp);
+  if (!ep) return null;
+  const close = () => useEpisodeMenu.setState({ ep: null });
+  const done = watch.status === "watched";
+  const playable = !!(ep.audioUrl || ep.videoId || saved);
+
+  return (
+    <MobileSheet title={ep.title} onClose={close}>
+      {playable && (
+        <>
+          <button onClick={() => { close(); selectionFeedback(); playNextInQueue(ep); }}>
+            <ListStart size={20} />
+            <span>{t("下一首播放")}</span>
+          </button>
+          <button onClick={() => { close(); selectionFeedback(); addToQueue(ep); }}>
+            <ListPlus size={20} />
+            <span>{queued ? t("已在播放列表中") : t("加入播放列表")}</span>
+            {queued && <Check className="row-check" />}
+          </button>
+        </>
+      )}
+      <button onClick={() => {
+        close();
+        selectionFeedback();
+        void markWatched(ep, !done);
+        useStore.getState().notify(done ? t("已标为未听") : t("已标为已听"));
+      }}>
+        <CheckCheck size={20} />
+        <span>{done ? t("标为未听") : t("标为已听")}</span>
+      </button>
+      <button className="favorite-row" aria-pressed={fav} onClick={() => {
+        close();
+        selectionFeedback();
+        toggleFavorite(ep);
+      }}>
+        <span><BrandGlyph name="saved" /></span>
+        <span>{fav ? t("取消收藏") : t("收藏这一集")}</span>
+        {fav && <Check className="row-check" />}
+      </button>
+      {saved ? (
+        <button className="destructive" onClick={async () => {
+          close();
+          if (await ask({ title: t("清理这一集的离线音频？"), ok: t("清理"), danger: true })) void removeDownload(ep.id);
+        }}>
+          <Trash2 />
+          <span>{saved.cached ? t("清理缓存") : t("删除下载")}</span>
+          <small>{bytes(saved.bytes)}</small>
+        </button>
+      ) : (ep.audioUrl || (!STORE && ep.videoId)) && (
+        <button onClick={() => {
+          close();
+          if (progress !== undefined) cancelDownload(ep.id);
+          else void downloadEpisode(ep);
+        }}>
+          <BrandGlyph name="cache" />
+          <span>{progress !== undefined ? t("取消缓存") : t("缓存音频")}</span>
+          {typeof progress === "number" && <small>{Math.round(progress * 100)}%</small>}
+        </button>
+      )}
+    </MobileSheet>
+  );
+}
+
 /** A round play button whose ring fills as the episode is heard; it pauses the episode that is playing. */
 export function PlayRing({ ep }: { ep: Episode }) {
   const { isCurrent, playing, loading, player } = useStore(useShallow((s) => ({
     isCurrent: s.current?.id === ep.id, playing: s.current?.id === ep.id && s.playing,
     loading: s.current?.id === ep.id && !!s.loadingSince, player: s.player,
   })));
+  const watch = useEpisodeWatch(ep);
   const live = useStore((s) => (s.current?.id === ep.id && s.length > 0 ? s.time / s.length : null));
-  const done = live ?? (ep.duration && ep.progress > 5 ? Math.min(1, ep.progress / ep.duration) : 0);
+  const done = live ?? (watch.status === "watched" ? 1 : watch.pct / 100);
   const r = 15.5, c = 2 * Math.PI * r;
   const busy = playing || loading;
   const press = (e: React.MouseEvent) => {
     e.stopPropagation();
     selectionFeedback();
     if (isCurrent && player) player.toggle();
-    else playAll([ep]);
+    else playSingle(ep);
   };
   return <button type="button" className={`play-ring ${busy ? "on" : ""}`} aria-label={busy ? t("暂停") : t("播放")} onClick={press}>
     <svg className="ring" viewBox="0 0 36 36" aria-hidden>
@@ -75,20 +152,28 @@ export function PlayRing({ ep }: { ep: Episode }) {
 }
 
 /** One episode, the way a podcast app lists it: artwork, a two-line title, a line of what it is about, then
- *  length and date, with a play button at the end of the row. */
+ *  length and date, with a play button and quick actions at the end of the row. */
 function EpisodeRow({ ep, showShow, hit, query }: { ep: Episode; showShow: boolean; hit?: ShowHit; query?: string }) {
   const openEpisode = useStore((s) => s.openEpisode);
   const open = () => (hit?.time != null ? openAt(ep, hit.time) : openEpisode(ep));
   const isCurrent = useStore((s) => s.current?.id === ep.id);
   const zh = useZh(ep.title);
-  const pct = ep.duration && ep.progress > 5 ? Math.min(100, (ep.progress / ep.duration) * 100) : 0;
+  const watch = useEpisodeWatch(ep);
   const saved = useOffline((s) => s.saved[ep.id]);
   const loading = useOffline((s) => s.active[ep.id]);
   const shared = useSharedHits((s) => !!s.ids[ep.id]);
   const translated = !!zh && zh !== ep.title;
-  const left = pct > 0 && pct < 97 ? Math.max(1, Math.round(((ep.duration ?? 0) - ep.progress) / 60)) : 0;
+  const played = watch.status === "watched";
+  const left = watch.status === "in-progress" ? watch.leftMin : 0;
   return (
-    <div className={`feed-row ${isCurrent ? "playing" : ""} ${pct >= 97 ? "played" : ""}`} role="button" tabIndex={0} onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
+    <div
+      className={`feed-row ${isCurrent ? "playing" : ""} ${played ? "played" : ""}`}
+      role="button"
+      tabIndex={0}
+      onClick={open}
+      onContextMenu={(e) => { e.preventDefault(); selectionFeedback(); openEpisodeMenu(ep); }}
+      onKeyDown={(e) => e.key === "Enter" && open()}
+    >
       <div className="feed-art">
         {ep.cover ? <img src={unboxYoutube(ep.cover)} alt="" loading="lazy" onError={(e) => {
           const i = e.currentTarget;
@@ -107,7 +192,7 @@ function EpisodeRow({ ep, showShow, hit, query }: { ep: Episode; showShow: boole
           </p>
         )}
         <p className="feed-meta">
-          {left ? <span className="feed-left">{t("剩 {n} 分钟", { n: left })}</span> : pct >= 97 ? <span>{t("已听完")}</span> : ep.duration ? <span>{duration(ep.duration)}</span> : null}
+          {left > 0 ? <span className="feed-left">{t("剩 {n} 分钟", { n: left })}</span> : played ? <span className="feed-played"><Check size={11} /> {t("已听完")}</span> : ep.duration ? <span>{duration(ep.duration)}</span> : null}
           {ep.published ? <span>{date(ep.published)}</span> : null}
           {ep.deep && <span className="feed-flag deep">{t("精读")}</span>}
           {!ep.deep && (ownSubs(ep) || shared) && <span className="feed-flag">{t("字幕")}</span>}
@@ -115,7 +200,14 @@ function EpisodeRow({ ep, showShow, hit, query }: { ep: Episode; showShow: boole
           {loading !== undefined && <span className="feed-flag">{loading == null ? t("缓存中") : t("缓存中 {pct}%", { pct: Math.round(loading * 100) })}</span>}
         </p>
       </div>
-      {(ep.audioUrl || ep.videoId || saved) && <PlayRing ep={ep} />}
+      <div className="feed-actions">
+        {(ep.audioUrl || ep.videoId || saved) && <PlayRing ep={ep} />}
+        <button type="button" className="feed-more-btn" aria-label={t("更多操作")} aria-haspopup="dialog" onClick={(e) => {
+          e.stopPropagation();
+          selectionFeedback();
+          openEpisodeMenu(ep);
+        }}><BrandGlyph name="more" size={16} /></button>
+      </div>
     </div>
   );
 }
@@ -212,7 +304,7 @@ function checkShared(eps: Episode[]) {
   const ids = eps.filter((e) => !ownSubs(e) && !askedShared.has(e.id)).map((e) => e.id).slice(0, 100);
   if (!ids.length) return;
   ids.forEach((id) => askedShared.add(id));
-  void api.sharedExists(ids).then((hit) => {
+  void api.sharedExists(ids, lang()).then((hit) => {
     if (hit.length) useSharedHits.setState((s) => ({ ids: { ...s.ids, ...Object.fromEntries(hit.map((id) => [id, true as const])) } }));
   }).catch(() => {});
 }
@@ -251,6 +343,13 @@ function SubscribedStrip() {
         <span className="sub-cover">{showIcon(s)}{s.unplayed > 0 && <i className="sub-dot" aria-hidden />}</span>
         <span className="sub-name"><ShowName title={s.title} /></span>
       </button>)}
+      <button className="sub-tile sub-tile-add" onClick={() => {
+        selectionFeedback();
+        useStore.setState({ addOpen: true, addTab: "search" });
+      }} aria-label={t("添加节目")}>
+        <span className="sub-cover"><span className="sub-add-box"><Plus size={22} aria-hidden /></span></span>
+        <span className="sub-name">{t("添加节目")}</span>
+      </button>
     </div>
   </section>;
 }
@@ -272,13 +371,13 @@ export function LatestView() {
   }, [shows]);
   useEffect(() => { void Promise.all(favorites.slice(0, 30).map((f) => api.getEpisode(f.id).catch(() => null))).then((r) => setFavEps(r.filter((x): x is Episode => !!x))); }, [favorites]);
   useEffect(() => { const ids = savedIds ? savedIds.split(",") : []; void Promise.all(ids.slice(0, 30).map((id) => api.getEpisode(id).catch(() => null))).then((r) => setDlEps(r.filter((x): x is Episode => !!x))); }, [savedIds]);
-  const unfinished = (e: Episode) => e.progress > 5 && (!e.duration || e.progress < e.duration * 0.97);
+  const unfinished = (e: Episode) => !isWatched(e) && e.progress > 5;
   const hero = recent.find(unfinished) ?? null;
   // Up next: other unfinished episodes, then saved ones not started yet.
-  const upNext = [...recent.filter((e) => unfinished(e) && e.id !== hero?.id), ...favEps.filter((e) => !unfinished(e) && !(e.duration && e.progress >= e.duration * 0.97))]
+  const upNext = [...recent.filter((e) => unfinished(e) && e.id !== hero?.id), ...favEps.filter((e) => !unfinished(e) && !isWatched(e))]
     .filter((e, i, a) => a.findIndex((x) => x.id === e.id) === i).slice(0, 12);
   // Latest first, but in the top grid episodes that open with subtitles come before ones that need transcribing.
-  const unheard = (eps ?? []).filter((e) => !(e.duration && e.progress >= e.duration * 0.97));
+  const unheard = (eps ?? []).filter((e) => !isWatched(e));
   const shared = useSharedHits((s) => s.ids);
   useEffect(() => { checkShared(unheard.slice(0, 18)); }, [eps]);
   const fresh = [...unheard.slice(0, 18).filter((e) => hasSubs(e, shared)), ...unheard.slice(0, 18).filter((e) => !hasSubs(e, shared)), ...unheard.slice(18)];
@@ -306,10 +405,16 @@ export function LatestView() {
     <div className="page home" ref={pageRef} {...pullRefresh.handlers}>
       <PullIndicator pull={pullRefresh.pull} armed={pullRefresh.armed} refreshing={pullRefresh.refreshing} />
       <PageHeading wordmark>
-        <button className="heading-tool" onClick={() => {
-          flushSync(() => useStore.setState({ view: { kind: "discover" }, history: [] }));
-          document.querySelector<HTMLInputElement>(".top-search input")?.focus();
-        }} aria-label={t("搜索节目")}><BrandGlyph name="search" /></button>
+        <div className="heading-tools">
+          <button className="heading-tool" onClick={() => {
+            selectionFeedback();
+            useStore.setState({ addOpen: true, addTab: "search" });
+          }} aria-label={t("添加节目")}><BrandGlyph name="plus" /></button>
+          <button className="heading-tool" onClick={() => {
+            flushSync(() => useStore.setState({ view: { kind: "discover" }, history: [] }));
+            document.querySelector<HTMLInputElement>(".top-search input")?.focus();
+          }} aria-label={t("搜索节目")}><BrandGlyph name="search" /></button>
+        </div>
       </PageHeading>
       <SubscribedStrip />
       {featured && <ContinueHero ep={featured} continuing={!!hero} />}
@@ -364,10 +469,17 @@ export function RecentView({ savedFirst = false }: { savedFirst?: boolean }) {
     return () => { live = false; };
   }, [favorites]);
   // "Play all" skips what's already finished.
-  const playable = (saved ?? []).filter((e) => !e.duration || e.progress < e.duration * 0.97);
+  const playable = (saved ?? []).filter((e) => !isWatched(e));
+  const { setQueueOpen } = useLibrary(useShallow((s) => ({ setQueueOpen: s.setQueueOpen })));
   return (
     <div className="page collection-page">
-      <PageHeading title={savedFirst ? t("收藏") : t("最近播放")} />
+      <PageHeading title={savedFirst ? t("收藏") : t("最近播放")}>
+        {queued > 0 && (
+          <button className="link-btn" onClick={() => setQueueOpen(true)}>
+            <ListMusic size={15} /> {t("待播（{n}）", { n: queued })}
+          </button>
+        )}
+      </PageHeading>
       {savedFirst && (playable.length > 0 || queued > 0) && <div className="collection-actions">
         {playable.length > 0 && <button className="btn primary" onClick={() => playAll(playable)}>
           <BrandGlyph name="play" size={20} />{t("全部播放（{n} 集）", { n: playable.length })}
@@ -416,9 +528,71 @@ export function DownloadsView() {
 // ---- show page ----------------------------------------------------------------------------------
 
 type Filter = ShowFinder["filter"];
-const SHOW_FILTERS = ["all", "unplayed", "subs"] as const;
-const showFilterLabel = (value: Filter) => value === "all" ? t("全部") : value === "unplayed" ? t("未听") : t("有字幕");
+const SHOW_FILTERS = ["all", "unplayed", "played", "subs"] as const;
+const showFilterLabel = (value: Filter) => value === "all" ? t("全部") : value === "unplayed" ? t("未听") : value === "played" ? t("已听") : t("有字幕");
 type ShowSearch = { term: string; hits: ShowHit[] | null };
+
+const SHOW_RATES = [0.8, 1, 1.25, 1.5, 1.75, 2];
+const SKIP_SECONDS = [0, 15, 30, 45, 60, 90, 120];
+
+function ShowRulesSheet({ showId, title, onClose }: { showId: string; title: string; onClose: () => void }) {
+  const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
+  const rate = settings.showRates?.[showId];
+  const skips = settings.showSkips?.[showId] ?? {};
+  const setShowRate = (next?: number) => {
+    selectionFeedback();
+    const map = { ...(settings.showRates ?? {}) };
+    if (next == null) delete map[showId];
+    else map[showId] = next;
+    void saveSettings({ showRates: map });
+  };
+  const setSkip = (key: "intro" | "outro", sec: number) => {
+    selectionFeedback();
+    const map = { ...(settings.showSkips ?? {}) };
+    const cur = { ...(map[showId] ?? {}) };
+    if (sec <= 0) delete cur[key];
+    else cur[key] = sec;
+    if (!cur.intro && !cur.outro) delete map[showId];
+    else map[showId] = cur;
+    void saveSettings({ showSkips: map });
+  };
+  return (
+    <MobileSheet title={t("节目播放设置")} doneLabel={t("完成")} onClose={onClose} className="show-rules-sheet">
+      <div className="show-rules">
+        <p className="show-rules-sub">{title}</p>
+        <div className="show-rules-group">
+          <span className="show-rules-label">{t("默认倍速")}</span>
+          <div className="show-rules-chips">
+            <button className={rate == null ? "on" : ""} onClick={() => setShowRate(undefined)}>{t("跟随全局")}</button>
+            {SHOW_RATES.map((r) => (
+              <button key={r} className={rate === r ? "on" : ""} onClick={() => setShowRate(r)}>{r}×</button>
+            ))}
+          </div>
+        </div>
+        <div className="show-rules-group">
+          <span className="show-rules-label">{t("自动跳过片头")}</span>
+          <div className="show-rules-chips">
+            {SKIP_SECONDS.map((s) => (
+              <button key={s} className={(skips.intro ?? 0) === s ? "on" : ""} onClick={() => setSkip("intro", s)}>
+                {s === 0 ? t("关闭") : t("{n} 秒", { n: s })}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="show-rules-group">
+          <span className="show-rules-label">{t("自动跳过片尾")}</span>
+          <div className="show-rules-chips">
+            {SKIP_SECONDS.map((s) => (
+              <button key={s} className={(skips.outro ?? 0) === s ? "on" : ""} onClick={() => setSkip("outro", s)}>
+                {s === 0 ? t("关闭") : t("{n} 秒", { n: s })}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </MobileSheet>
+  );
+}
 
 export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
@@ -432,6 +606,7 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
   const [expanded, setExpanded] = useState(false);
   const [showOrig, setShowOrig] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [showRulesOpen, setShowRulesOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(finder?.searchOpen ?? false);
   const names = useShowName(show?.title ?? "");
@@ -456,7 +631,7 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
   };
   const closeSearch = () => {
     flushSync(() => { setQuery(""); setSearch(null); setSearchOpen(false); });
-    searchButton.current?.focus({ preventScroll: true });
+    searchButton.current && focusIfKeyboard(searchButton.current);
   };
   useEffect(() => {
     if (!term) return;
@@ -478,17 +653,21 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
     return () => window.removeEventListener("keydown", key);
   }, []);
   const [month, setMonth] = useState<string | null>(finder?.month ?? null);
+  const [sortOrder, setSortOrder] = useState<"newest" | "oldest">(finder?.sort ?? "newest");
   useLayoutEffect(() => {
     const { view } = useStore.getState();
     if (view.kind !== "show" || view.id !== id) return;
-    const finding = searchOpen || filter !== "all" || month ? { searchOpen, query, filter, month } : undefined;
+    const finding = searchOpen || filter !== "all" || month || sortOrder !== "newest"
+      ? { searchOpen, query, filter, sort: sortOrder, month }
+      : undefined;
     if (!finding && !view.finder) return;
     useStore.setState({ view: { ...view, finder: finding } });
-  }, [id, searchOpen, query, filter, month]);
+  }, [id, searchOpen, query, filter, sortOrder, month]);
   const matchesFilters = (e: Episode) =>
-    (filter === "all" || (filter === "unplayed" ? e.progress < 5 : e.hasTranscript || e.transcriptUrl)) &&
+    (filter === "all" || (filter === "unplayed" ? !isWatched(e) : filter === "played" ? isWatched(e) : !!(e.hasTranscript || e.transcriptUrl))) &&
     (!month || (!!e.published && episodeMonth(e.published) === month));
-  const shown = eps?.filter(matchesFilters) ?? null;
+  const filteredEps = eps?.filter(matchesFilters) ?? null;
+  const shown = filteredEps ? (sortOrder === "oldest" ? [...filteredEps].reverse() : filteredEps) : null;
   const result = search?.term === term ? search : null;
   const hits = result?.hits?.filter(({ episode }) => matchesFilters(episode));
   const clearFilters = () => { setFilter("all"); setMonth(null); };
@@ -510,10 +689,9 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
       else if (choice && months.some(([id]) => id === choice)) setMonth(choice);
     }
   };
-  // "Play all" follows the list as filtered, newest first, skipping finished and unplayable episodes.
-  const playable = (shown ?? []).filter((e) => (e.audioUrl || e.videoId) && !(e.duration && e.progress >= e.duration * 0.97));
-  if (!show) return <><MobileBack /><div className="page" /></>;
-  const art = showArt(show);
+  // "Play all" follows the list as displayed, skipping finished and unplayable episodes.
+  const playable = (shown ?? []).filter((e) => (e.audioUrl || e.videoId) && !isWatched(e));
+  const hasUnwatched = (eps ?? []).some((e) => !isWatched(e));
   const pageRef = useRef<HTMLDivElement>(null);
   const refresh = async () => {
     setBusy(true);
@@ -528,6 +706,8 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
     } catch (e) { notify(errorText(e)); } finally { setBusy(false); }
   };
   const pullRefresh = usePullRefresh(pageRef, refresh);
+  if (!show) return <><MobileBack /><div className="page" /></>;
+  const art = showArt(show);
   const remove = async () => {
     setMenu(false);
     if (!(await ask({ title: t("取消订阅「{name}」？", { name: show.title }), message: t("已生成的字幕、精读和收听进度会保留。"), ok: t("取消订阅"), danger: true }))) return;
@@ -550,8 +730,17 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
           {expanded && descZh && <button className="link-btn" onClick={() => setShowOrig(!showOrig)}>{showOrig ? t("看中文") : t("查看原文")}</button>}
             {menu && <MobileSheet title={names.zh ?? names.orig} onClose={() => setMenu(false)}>
               <button disabled={busy} onClick={() => { setMenu(false); void refresh(); }}><RefreshCw />{t("检查更新")}</button>
+              <button onClick={() => { setMenu(false); setShowRulesOpen(true); }}><SlidersHorizontal />{t("节目播放设置")}</button>
+              {hasUnwatched && <button onClick={async () => {
+                setMenu(false);
+                if (eps && await ask({ title: t("把本节目所有单集标为已听？"), ok: t("全部标为已听") })) {
+                  const n = await markShowAllWatched(id, eps);
+                  notify(n > 0 ? t("已将 {n} 集标为已听", { n }) : t("全部已听"));
+                }
+              }}><CheckCheck />{t("全部标为已听")}</button>}
               <button className="destructive" onClick={() => void remove()}><Trash2 />{t("取消订阅")}</button>
             </MobileSheet>}
+            {showRulesOpen && <ShowRulesSheet showId={id} title={names.zh ?? names.orig} onClose={() => setShowRulesOpen(false)} />}
         </div>
       </div>
       {companion && <button className="show-companion" onClick={() => go({ kind: "channel", input: companion.input })}>
@@ -560,6 +749,7 @@ export function ShowView({ id, finder }: { id: string; finder?: ShowFinder }) {
       <div className="episode-list-tools">
         <h2>{term ? t("搜索结果") : t("全部单集")}</h2>
         {!searchOpen && playable.length > 0 && <button className="queue-play" onClick={() => playAll(playable)}><Play size={16} fill="currentColor" />{t("播放全部")}</button>}
+        {!searchOpen && (eps?.length ?? 0) > 1 && <button className="icon-btn" aria-label={sortOrder === "newest" ? t("切为最早优先") : t("切为最新优先")} title={sortOrder === "newest" ? t("最新优先") : t("最早优先")} onClick={() => { selectionFeedback(); setSortOrder(sortOrder === "newest" ? "oldest" : "newest"); }}><ArrowUpDown size={18} className={sortOrder === "oldest" ? "filter-active" : undefined} /></button>}
         {!searchOpen && <button ref={searchButton} className="icon-btn" aria-label={t("搜索本节目")} onClick={beginSearch}><BrandGlyph name="search" /></button>}
         <button className={`icon-btn ${activeFilter ? "filter-active" : ""}`} aria-label={t("筛选单集")} aria-haspopup="dialog" onClick={(event) => void openFilters(event.currentTarget)}><BrandGlyph name="filter" /></button>
       </div>
@@ -680,14 +870,14 @@ export function DiscoverView() {
 }
 
 /** A channel before subscribing: what it is, its latest episodes (playable), and one clear subscribe button. */
-export function ChannelView({ input }: { input: string }) {
+export function ChannelView({ input, meta }: { input: string; meta?: { title?: string; author?: string; cover?: string } }) {
   const { shows, reloadShows, notify, go } = useStore(useShallow((s) => ({ shows: s.shows, reloadShows: s.reloadShows, notify: s.notify, go: s.go })));
-  const pick = PICKS.find((p) => sameFeed(p.input, input));
-  const sub = shows.find((s) => sameFeed(s.feedUrl, input) || (pick?.deep && sameFeed(s.feedUrl, pick.input)));
   const [data, setData] = useState<{ show: Show; episodes: Episode[] } | null>(null);
   const [error, setError] = useState<"trust" | "network" | null>(null);
   const [busy, setBusy] = useState(false);
-  const names = useShowName(data?.show.title ?? pick?.title ?? "");
+  const pick = PICKS.find((p) => sameFeed(p.input, input));
+  const sub = shows.find((s) => sameFeed(s.feedUrl, input) || (data && (s.id === data.show.id || sameFeed(s.feedUrl, data.show.feedUrl))) || (pick?.deep && sameFeed(s.feedUrl, pick.input)));
+  const names = useShowName(data?.show.title ?? pick?.title ?? meta?.title ?? "");
   const { month, setMonth, filtered: shownCh } = useMonthFilter(data?.episodes ?? null);
   const [refreshing, setRefreshing] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -712,7 +902,7 @@ export function ChannelView({ input }: { input: string }) {
       if (r.show) { scheduleAutoSync(); notify(t("已订阅「{name}」", { name: pick ? pickName(pick) : r.show.title })); go({ kind: "show", id: r.show.id }); }
     } catch (e) { notify(errorText(e)); } finally { setBusy(false); }
   };
-  const art = pick?.cover ? { src: pick.cover, video: false } : data ? showArt(data.show) : { src: undefined, video: false };
+  const art = pick?.cover ? { src: pick.cover, video: false } : data ? showArt(data.show) : meta?.cover ? { src: meta.cover, video: false } : { src: undefined, video: false };
   const cover = art.src;
 
   const desc = pick ? t(pick.intro) : (data?.show.description ?? "").replace(/<[^>]+>/g, "").trim().slice(0, 300);
@@ -721,9 +911,9 @@ export function ChannelView({ input }: { input: string }) {
       <div className={`show-head ${art.video ? "video-art" : ""}`} style={cover ? { "--cover": `url("${cover}")` } as React.CSSProperties : undefined}>
         {cover ? <img src={cover} alt="" onError={ytFallback} /> : <div className="cover-fallback" />}
         <div className="show-info">
-          <p className="meta-line">{pick?.deep ? t("乔木精读 · 中文标题、精读长文与原文文稿") : pick?.by ?? data?.show.author ?? t("频道")}</p>
+          <p className="meta-line">{pick?.deep ? t("乔木精读 · 中文标题、精读长文与原文文稿") : pick?.by ?? data?.show.author ?? meta?.author ?? t("频道")}</p>
           <h1 className="show-title-h">{pick ? pickName(pick) : names.zh ?? names.orig}</h1>
-          {(pick ? isChineseUi() && pick.zh !== pick.title : names.zh) && <span className="orig-line clamp1">{pick?.title ?? data?.show.title}</span>}
+          {(pick ? isChineseUi() && pick.zh !== pick.title : names.zh) && <span className="orig-line clamp1">{pick?.title ?? data?.show.title ?? meta?.title}</span>}
           {desc && <p className="show-desc clamp3">{desc}</p>}
           <div className="row-actions">
             {sub
@@ -750,5 +940,5 @@ export function ChannelView({ input }: { input: string }) {
 
 export function showIcon(show: Show) {
   const art = showArt(show);
-  return art.src ? <img src={art.src} alt="" loading="lazy" onError={ytFallback} /> : <div className="cover-fallback">{show.title.slice(0, 1)}</div>;
+  return art.src ? <img src={art.src} alt="" loading="lazy" onError={ytFallback} /> : <div className="cover-fallback">{(show.title ?? "").slice(0, 1)}</div>;
 }

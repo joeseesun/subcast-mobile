@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { X } from "lucide-react";
+import { blurNonInputActive, focusIfKeyboard } from "../lib/focus";
 import { IS_MAC, t } from "../lib/i18n";
 
 type Choice = { id: string; title: string; selected: boolean; symbol?: string };
@@ -12,11 +13,12 @@ export async function presentNativeChoices(title: string, rows: Choice[], trigge
   if (!IS_MAC) return null;
   if (presentingChoice) return "";
   presentingChoice = true;
+  blurNonInputActive();
   try {
     const choice = await invoke<string | null>("plugin:mobile|present_settings_index", {
       state: { title, done: t("取消"), choiceSheet: true, groups: moreRows.length ? [rows, moreRows] : [rows] },
     });
-    if (choice !== null) trigger.focus({ preventScroll: true });
+    if (choice !== null) focusIfKeyboard(trigger);
     return choice;
   } catch {
     return null;
@@ -47,12 +49,19 @@ export function MobileSheet({ title, doneLabel, onClose, children, className }: 
   useEffect(() => {
     const dialog = ref.current!;
     const trigger = document.activeElement as HTMLElement | null;
-    if (dialog.showModal) dialog.showModal(); else dialog.setAttribute("open", "");
-    titleRef.current?.focus({ preventScroll: true });
+    blurNonInputActive();
+    if (dialog.showModal) {
+      if (!dialog.open) {
+        try { dialog.showModal(); } catch { dialog.setAttribute("open", ""); }
+      }
+    } else if (!dialog.open) {
+      dialog.setAttribute("open", "");
+    }
+    focusIfKeyboard(titleRef.current);
     return () => {
       window.clearTimeout(closeTimer.current);
       dialog.close?.();
-      trigger?.focus({ preventScroll: true });
+      focusIfKeyboard(trigger);
     };
   }, []);
 

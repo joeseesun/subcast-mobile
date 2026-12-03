@@ -1,28 +1,109 @@
-//! Cross-device synchronization over iCloud Drive (via native iOS security-scoped folder bookmark)
-//! and WebDAV (`subcast-sync.json` v2 + `episodes/<episode_id>.json`).
+//! Cross-device synchronization over iCloud Drive (via native iOS security-scoped folder bookmark),
+//! WebDAV, and zero-registration E2EE Cloud Sync (`subcast-sync.json` v2 + `episodes/<episode_id>.json`).
 use crate::{db, llm, model::*, net, AppState, Fetched};
 use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
+use crate::ai_sync;
 
 pub const SYNC_FILE_NAME: &str = "subcast-sync.json";
 pub const SYNC_SCHEMA_VERSION: u32 = 2;
 pub const WEBDAV_KEY_ACCOUNT: &str = "sync.webdav";
+pub const CLOUD_KEY_ACCOUNT: &str = "sync.cloud";
+pub const DEFAULT_CLOUD_SYNC_URL: &str = "https://subcast.qiaomu.ai";
+const CLOUD_WIRE_VERSION: u8 = 1;
+const SYNC_KEY_LEN: usize = 20;
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const TOMBSTONE_TTL_MS: i64 = 90 * 24 * 3600 * 1000;
 const MAX_SYNC_EPISODES: usize = 5000;
+
+/// The shared AI settings (ai_sync::SHARED_KEYS) this app has. The rest pass through untouched.
+const KNOWN_AI_KEYS: &[&str] = &[
+    "providers",
+    "chatProvider",
+    "chatModel",
+    "translateProvider",
+    "translateMode",
+    "translateQuality",
+    "modelChosen",
+    "thinkingMode",
+    "chatPrompt",
+    "chatPromptOn",
+    "quickPrompts",
+    "cloudAsr",
+    "ttsServices",
+];
+
+const BUILTIN_PROVIDER_IDS: &[&str] = &[
+    "deepseek",
+    "siliconflow",
+    "tokendance",
+    "openrouter",
+    "opencode-go",
+    "anthropic",
+    "openai",
+    "google-gemini",
+    "moonshot",
+    "zhipu",
+    "qwen-cn",
+    "doubao",
+    "minimax-cn",
+    "stepfun",
+    "qianfan",
+    "hunyuan",
+    "mimo",
+    "mimo-token-plan",
+    "xai",
+    "mistral",
+    "groq",
+    "perplexity",
+    "nvidia",
+    "together",
+    "fireworks",
+    "cerebras",
+    "custom",
+];
+
+const BUILTIN_ASR_ACCOUNTS: &[&str] = &[
+    "asr.doubao",
+    "asr.deepseek",
+    "asr.siliconflow",
+    "asr.groq",
+    "asr.openai",
+    "asr.glm",
+    "asr.stepfun",
+];
+
+const BUILTIN_TTS_ACCOUNTS: &[&str] = &[
+    "tts.doubao",
+    "tts.elevenlabs",
+    "tts.custom",
+    "tts.qwen",
+    "tts.minimax",
+    "tts.openai",
+    "tts.siliconflow",
+    "tts.mimo",
+    "tts.mimo-token-plan",
+    "tts.deepseek",
+];
 
 static SYNC_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfig {
+    #[serde(default)]
+    pub cloud_enabled: bool,
+    #[serde(default)]
+    pub cloud_url: String,
     #[serde(default)]
     pub icloud_enabled: bool,
     #[serde(default)]
@@ -41,6 +122,8 @@ pub struct SyncConfig {
     pub sync_progress: bool,
     #[serde(default = "default_true")]
     pub sync_content: bool,
+    #[serde(default = "default_true")]
+    pub sync_ai: bool,
 }
 
 fn default_webdav_path() -> String {
@@ -137,6 +220,9 @@ pub struct SyncSnapshot {
     pub content_index: BTreeMap<String, ContentIndexEntry>,
 }
 
+/// The AI-config object and its key entries: the cross-device protocol in ai_sync.rs.
+pub use crate::ai_sync::{AiConfig as SyncAiConfig, SecretEntry as SyncSecretEntry};
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ICloudStatus {
@@ -161,14 +247,28 @@ pub struct BackendSyncSummary {
     pub updated_episodes: usize,
     #[serde(default)]
     pub updated_content: usize,
+    #[serde(default)]
+    pub updated_ai: usize,
     pub uploaded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPairingInfo {
+    pub sync_code: String,
+    pub qr_uri: String,
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct StoredSyncStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +279,10 @@ struct StoredSyncStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
     pub icloud: ICloudStatus,
+    #[serde(default)]
+    pub cloud_paired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_icloud: Option<BackendSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +301,15 @@ pub struct SyncReport {
 
 pub fn canonical_feed_key(url: &str) -> String {
     let trimmed = url.trim();
+    if let Some(cid) = crate::feeds::youtube_channel_id_from_feed(trimmed) {
+        return crate::feeds::channel_feed(&cid);
+    }
+    if let Some(rest) = trimmed.split("xiaoyuzhoufm.com/podcast/").nth(1) {
+        let pid: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if pid.len() == 24 {
+            return format!("https://www.xiaoyuzhoufm.com/podcast/{}", pid.to_ascii_lowercase());
+        }
+    }
     if trimmed.contains('?') || trimmed.contains('#') {
         trimmed.to_string()
     } else {
@@ -565,11 +678,17 @@ fn auth_err() -> anyhow::Error {
     anyhow!("WebDAV 账号或密码错误（坚果云请使用应用密码）")
 }
 
+fn dir_collection_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    format!("{trimmed}/")
+}
+
 async fn webdav_dir_exists(dir_url: &str, user: &str, pass: &str) -> Result<bool> {
     let propfind = Method::from_bytes(b"PROPFIND")?;
+    let target = dir_collection_url(dir_url);
     let res = send_retry(|| {
         net::client()
-            .request(propfind.clone(), dir_url)
+            .request(propfind.clone(), &target)
             .basic_auth(user, Some(pass))
             .header("Depth", "0")
             .send()
@@ -585,20 +704,21 @@ async fn webdav_dir_exists(dir_url: &str, user: &str, pass: &str) -> Result<bool
 async fn webdav_ensure_dirs(dirs: &[String], user: &str, pass: &str) -> Result<()> {
     let mkcol = Method::from_bytes(b"MKCOL")?;
     for dir in dirs {
+        let target = dir_collection_url(dir);
         let res = send_retry(|| {
             net::client()
-                .request(mkcol.clone(), dir)
+                .request(mkcol.clone(), &target)
                 .basic_auth(user, Some(pass))
                 .send()
         })
         .await?;
         let code = res.status().as_u16();
         match code {
-            200 | 201 | 204 | 301 | 302 | 405 => {}
+            200 | 201 | 204 | 405 => {}
             401 | 403 => return Err(auth_err()),
-            409 => {
-                if !webdav_dir_exists(dir, user, pass).await? {
-                    return Err(anyhow!("无法创建 WebDAV 目录（HTTP 409）"));
+            301 | 302 | 409 => {
+                if !webdav_dir_exists(&target, user, pass).await? {
+                    return Err(anyhow!("无法创建 WebDAV 目录（HTTP {code}）"));
                 }
             }
             _ => return Err(anyhow!("无法创建 WebDAV 目录（HTTP {code}）")),
@@ -615,11 +735,11 @@ pub async fn test_webdav(
 ) -> Result<String> {
     let (dirs, _, _) = webdav_urls(base_url, remote_path)?;
     let (user, pass) = resolve_webdav_creds(username, password_override)?;
-    let base = base_url.trim().trim_end_matches('/');
+    let base = dir_collection_url(base_url);
     let propfind = Method::from_bytes(b"PROPFIND")?;
     let res = send_retry(|| {
         net::client()
-            .request(propfind.clone(), base)
+            .request(propfind.clone(), &base)
             .basic_auth(&user, Some(&pass))
             .header("Depth", "0")
             .send()
@@ -635,7 +755,7 @@ pub async fn test_webdav(
     if code == 405 {
         let opt = send_retry(|| {
             net::client()
-                .request(Method::OPTIONS, base)
+                .request(Method::OPTIONS, &base)
                 .basic_auth(&user, Some(&pass))
                 .send()
         })
@@ -725,7 +845,315 @@ async fn webdav_put_atomic(file_url: &str, tmp_url: &str, user: &str, pass: &str
     Ok(())
 }
 
-// ---- Storage abstraction (iOS iCloud plugin / Local folder / WebDAV) --------------------------------
+// ---- Zero-registration E2EE Cloud Sync transport ----------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct CloudKeys {
+    space_id: String,
+    auth_token: String,
+    enc_key: [u8; 32],
+}
+
+pub fn encode_sync_code(raw: &[u8; SYNC_KEY_LEN]) -> String {
+    let mut chars = String::with_capacity(32);
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    for &byte in raw {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits_left += 8;
+        while bits_left >= 5 {
+            bits_left -= 5;
+            let idx = ((buffer >> bits_left) & 0x1f) as usize;
+            chars.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bits_left > 0 {
+        let idx = ((buffer << (5 - bits_left)) & 0x1f) as usize;
+        chars.push(BASE32_ALPHABET[idx] as char);
+    }
+    let mut out = String::from("SC1");
+    for chunk in chars.as_bytes().chunks(4) {
+        out.push('-');
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+pub fn decode_sync_code(input: &str) -> Result<[u8; SYNC_KEY_LEN]> {
+    let cleaned: String = input
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    let payload = cleaned.strip_prefix("SC1").unwrap_or(&cleaned);
+    if payload.len() != 32 {
+        return Err(anyhow!("同步口令格式无效，请检查后重试"));
+    }
+    let mut out = [0u8; SYNC_KEY_LEN];
+    let mut out_idx = 0usize;
+    let mut buffer: u32 = 0;
+    let mut bits_left: u8 = 0;
+    for b in payload.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'2'..=b'7' => 26 + (b - b'2'),
+            _ => return Err(anyhow!("同步口令包含无效字符，请检查后重试")),
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            if out_idx < SYNC_KEY_LEN {
+                out[out_idx] = ((buffer >> bits_left) & 0xff) as u8;
+                out_idx += 1;
+            }
+        }
+    }
+    if out_idx != SYNC_KEY_LEN || bits_left != 0 {
+        return Err(anyhow!("同步口令长度无效"));
+    }
+    Ok(out)
+}
+
+pub fn parse_pairing_input(input: &str) -> Result<([u8; SYNC_KEY_LEN], Option<String>)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("请输入同步口令或扫描配对二维码"));
+    }
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if url.scheme().eq_ignore_ascii_case("subcast") {
+            let mut key_param: Option<String> = None;
+            let mut url_param: Option<String> = None;
+            for (k, v) in url.query_pairs() {
+                if k == "k" && !v.trim().is_empty() {
+                    key_param = Some(v.into_owned());
+                } else if k == "u" && !v.trim().is_empty() {
+                    let u = v.trim().trim_end_matches('/').to_string();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        url_param = Some(u);
+                    }
+                }
+            }
+            let code = key_param.ok_or_else(|| anyhow!("配对链接里缺少同步口令"))?;
+            return Ok((decode_sync_code(&code)?, url_param));
+        }
+    }
+    Ok((decode_sync_code(trimmed)?, None))
+}
+
+fn derive_cloud_keys(raw: &[u8; SYNC_KEY_LEN]) -> CloudKeys {
+    let mut h_space = Sha256::new();
+    h_space.update(b"subcast:sync:v1:space:");
+    h_space.update(raw);
+    let space_hex = hex::encode(h_space.finalize());
+
+    let mut h_auth = Sha256::new();
+    h_auth.update(b"subcast:sync:v1:auth:");
+    h_auth.update(raw);
+    let auth_token = hex::encode(h_auth.finalize());
+
+    let mut h_enc = Sha256::new();
+    h_enc.update(b"subcast:sync:v1:enc:");
+    h_enc.update(raw);
+    let enc_digest = h_enc.finalize();
+    let mut enc_key = [0u8; 32];
+    enc_key.copy_from_slice(&enc_digest);
+
+    CloudKeys {
+        space_id: space_hex[..32].to_string(),
+        auth_token,
+        enc_key,
+    }
+}
+
+fn effective_cloud_base(cloud_url: &str) -> Result<String> {
+    let raw = cloud_url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(DEFAULT_CLOUD_SYNC_URL.to_string());
+    }
+    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+        return Err(anyhow!("请填写有效的云同步服务器地址（以 https:// 开头）"));
+    }
+    Ok(raw.to_string())
+}
+
+fn make_pairing_info(raw: &[u8; SYNC_KEY_LEN], cloud_url: &str) -> CloudPairingInfo {
+    let sync_code = encode_sync_code(raw);
+    let keys = derive_cloud_keys(raw);
+    let custom_url = {
+        let trimmed = cloud_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && trimmed != DEFAULT_CLOUD_SYNC_URL {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    };
+    let mut qr_uri = format!("subcast://sync?k={}", urlencoding::encode(&sync_code));
+    if let Some(ref u) = custom_url {
+        qr_uri.push_str("&u=");
+        qr_uri.push_str(&urlencoding::encode(u));
+    }
+    CloudPairingInfo {
+        sync_code,
+        qr_uri,
+        space_id: keys.space_id,
+        cloud_url: custom_url,
+    }
+}
+
+fn encrypt_cloud_blob(enc_key: &[u8; 32], aad: &[u8], plain_json: &[u8]) -> Result<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(plain_json)?;
+    let compressed = encoder.finish()?;
+
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow!("生成加密随机数失败"))?;
+
+    let unbound = UnboundKey::new(&AES_256_GCM, enc_key).map_err(|_| anyhow!("同步密钥初始化失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let mut in_out = compressed;
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(aad), &mut in_out)
+        .map_err(|_| anyhow!("加密同步数据失败"))?;
+
+    let mut wire = Vec::with_capacity(1 + 12 + in_out.len());
+    wire.push(CLOUD_WIRE_VERSION);
+    wire.extend_from_slice(&nonce_bytes);
+    wire.extend_from_slice(&in_out);
+    Ok(wire)
+}
+
+fn decrypt_cloud_blob(enc_key: &[u8; 32], aad: &[u8], wire: &[u8]) -> Result<String> {
+    use flate2::read::GzDecoder;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+    if wire.len() <= 1 + 12 + 16 || wire[0] != CLOUD_WIRE_VERSION {
+        return Err(anyhow!("云端同步数据版本不支持或已损坏"));
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&wire[1..13]);
+    let mut buf = wire[13..].to_vec();
+
+    let unbound = UnboundKey::new(&AES_256_GCM, enc_key).map_err(|_| anyhow!("同步密钥初始化失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let plain = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(aad), &mut buf)
+        .map_err(|_| anyhow!("同步密钥不匹配或云端数据已损坏"))?;
+
+    let mut decoder = GzDecoder::new(&*plain);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).map_err(|_| anyhow!("云端同步数据解压失败"))?;
+    Ok(text)
+}
+
+pub fn cloud_create_space(cloud_url: &str) -> Result<CloudPairingInfo> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut raw = [0u8; SYNC_KEY_LEN];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| anyhow!("生成同步密钥失败"))?;
+    let info = make_pairing_info(&raw, cloud_url);
+    llm::set_key(CLOUD_KEY_ACCOUNT, &info.sync_code)?;
+    Ok(info)
+}
+
+pub fn cloud_join_space(input: &str, fallback_url: &str) -> Result<CloudPairingInfo> {
+    let (raw, extracted_url) = parse_pairing_input(input)?;
+    let chosen_url = extracted_url.as_deref().unwrap_or(fallback_url);
+    let info = make_pairing_info(&raw, chosen_url);
+    llm::set_key(CLOUD_KEY_ACCOUNT, &info.sync_code)?;
+    Ok(info)
+}
+
+pub fn cloud_pairing_info(cloud_url: &str) -> Result<Option<CloudPairingInfo>> {
+    let Some(saved) = llm::get_key(CLOUD_KEY_ACCOUNT) else {
+        return Ok(None);
+    };
+    let Ok(raw) = decode_sync_code(&saved) else {
+        return Ok(None);
+    };
+    Ok(Some(make_pairing_info(&raw, cloud_url)))
+}
+
+pub async fn cloud_leave_space(delete_remote: bool, cloud_url: &str) -> Result<()> {
+    if delete_remote {
+        if let Some(saved) = llm::get_key(CLOUD_KEY_ACCOUNT) {
+            if let Ok(raw) = decode_sync_code(&saved) {
+                let keys = derive_cloud_keys(&raw);
+                let base = effective_cloud_base(cloud_url)?;
+                let url = format!("{base}/api/v1/sync/{}", keys.space_id);
+                let res = send_retry(|| {
+                    net::client()
+                        .delete(&url)
+                        .bearer_auth(&keys.auth_token)
+                        .send()
+                })
+                .await?;
+                let code = res.status().as_u16();
+                if code != 404 && !res.status().is_success() {
+                    return Err(anyhow!("清空云端同步数据失败（HTTP {code}）"));
+                }
+            }
+        }
+    }
+    llm::set_key(CLOUD_KEY_ACCOUNT, "")?;
+    Ok(())
+}
+
+async fn cloud_get_bytes(url: &str, auth_token: &str) -> Result<Option<Vec<u8>>> {
+    let res = send_retry(|| net::client().get(url).bearer_auth(auth_token).send()).await?;
+    let code = res.status().as_u16();
+    if code == 404 {
+        return Ok(None);
+    }
+    if code == 401 || code == 403 {
+        return Err(anyhow!("云同步密钥无效或已失效"));
+    }
+    if !res.status().is_success() {
+        return Err(anyhow!("读取云端同步数据失败（HTTP {code}）"));
+    }
+    Ok(Some(res.bytes().await?.to_vec()))
+}
+
+async fn cloud_put_bytes(url: &str, auth_token: &str, body: Vec<u8>) -> Result<()> {
+    let res = send_retry(|| {
+        net::client()
+            .put(url)
+            .bearer_auth(auth_token)
+            .header("Content-Type", "application/octet-stream")
+            .body(body.clone())
+            .send()
+    })
+    .await?;
+    let code = res.status().as_u16();
+    if code == 401 || code == 403 {
+        return Err(anyhow!("云同步密钥无效或已失效"));
+    }
+    if code == 413 {
+        return Err(anyhow!("云同步空间已满，请清理部分内容或使用自托管服务"));
+    }
+    if !res.status().is_success() {
+        return Err(anyhow!("上传云端同步数据失败（HTTP {code}）"));
+    }
+    Ok(())
+}
+
+fn cloud_snapshot_aad(space_id: &str) -> Vec<u8> {
+    format!("subcast:sync:v1:{space_id}:snapshot").into_bytes()
+}
+
+fn cloud_episode_aad(space_id: &str, ep_id: &str) -> Vec<u8> {
+    format!("subcast:sync:v1:{space_id}:ep:{ep_id}").into_bytes()
+}
+
+// ---- Storage abstraction (Cloud / iOS iCloud plugin / Local folder / WebDAV) -------------------------
 
 fn write_local_file(dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<()> {
     let target = dir.join(rel_path);
@@ -746,6 +1174,10 @@ fn write_local_file(dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 enum SyncStorage<'a> {
+    Cloud {
+        base_url: &'a str,
+        keys: &'a CloudKeys,
+    },
     IosICloud {
         app: &'a tauri::AppHandle,
     },
@@ -757,6 +1189,7 @@ enum SyncStorage<'a> {
         base_dir_url: &'a str,
         user: &'a str,
         pass: &'a str,
+        root_dirs_ready: bool,
         episodes_dir_ready: bool,
     },
 }
@@ -764,6 +1197,17 @@ enum SyncStorage<'a> {
 impl SyncStorage<'_> {
     async fn read_snapshot(&self) -> Result<Option<SyncSnapshot>> {
         let raw = match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let url = format!("{base_url}/api/v1/sync/{}/snapshot", keys.space_id);
+                match cloud_get_bytes(&url, &keys.auth_token).await? {
+                    Some(wire) => Some(decrypt_cloud_blob(
+                        &keys.enc_key,
+                        &cloud_snapshot_aad(&keys.space_id),
+                        &wire,
+                    )?),
+                    None => None,
+                }
+            }
             SyncStorage::IosICloud { app } => tauri_plugin_mobile::icloud_read(app, SYNC_FILE_NAME)
                 .await
                 .map_err(|e| anyhow!("{e}"))?,
@@ -786,15 +1230,30 @@ impl SyncStorage<'_> {
         }
     }
 
-    async fn write_snapshot(&self, snap: &SyncSnapshot) -> Result<()> {
-        let text = serde_json::to_string_pretty(snap)?;
+    async fn write_snapshot(&mut self, snap: &SyncSnapshot) -> Result<()> {
         match self {
-            SyncStorage::IosICloud { app } => tauri_plugin_mobile::icloud_write(app, SYNC_FILE_NAME, &text)
-                .await
-                .map_err(|e| anyhow!("{e}")),
-            SyncStorage::LocalFolder { dir } => write_local_file(dir, SYNC_FILE_NAME, text.as_bytes()),
-            SyncStorage::WebDav { root_dirs, base_dir_url, user, pass, .. } => {
-                webdav_ensure_dirs(root_dirs, user, pass).await?;
+            SyncStorage::Cloud { base_url, keys } => {
+                let json = serde_json::to_vec(snap)?;
+                let wire = encrypt_cloud_blob(&keys.enc_key, &cloud_snapshot_aad(&keys.space_id), &json)?;
+                let url = format!("{base_url}/api/v1/sync/{}/snapshot", keys.space_id);
+                cloud_put_bytes(&url, &keys.auth_token, wire).await
+            }
+            SyncStorage::IosICloud { app } => {
+                let text = serde_json::to_string_pretty(snap)?;
+                tauri_plugin_mobile::icloud_write(app, SYNC_FILE_NAME, &text)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))
+            }
+            SyncStorage::LocalFolder { dir } => {
+                let text = serde_json::to_string_pretty(snap)?;
+                write_local_file(dir, SYNC_FILE_NAME, text.as_bytes())
+            }
+            SyncStorage::WebDav { root_dirs, base_dir_url, user, pass, root_dirs_ready, .. } => {
+                if !*root_dirs_ready {
+                    webdav_ensure_dirs(root_dirs, user, pass).await?;
+                    *root_dirs_ready = true;
+                }
+                let text = serde_json::to_string_pretty(snap)?;
                 let file_url = format!("{base_dir_url}/{SYNC_FILE_NAME}");
                 let tmp_url = format!("{base_dir_url}/{SYNC_FILE_NAME}.tmp");
                 webdav_put_atomic(&file_url, &tmp_url, user, pass, text.into_bytes()).await
@@ -805,6 +1264,17 @@ impl SyncStorage<'_> {
     async fn read_episode(&self, ep_id: &str) -> Result<Option<EpisodeSyncBundle>> {
         let rel = format!("episodes/{ep_id}.json");
         let raw = match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{ep_id}", keys.space_id);
+                match cloud_get_bytes(&url, &keys.auth_token).await? {
+                    Some(wire) => Some(decrypt_cloud_blob(
+                        &keys.enc_key,
+                        &cloud_episode_aad(&keys.space_id, ep_id),
+                        &wire,
+                    )?),
+                    None => None,
+                }
+            }
             SyncStorage::IosICloud { app } => tauri_plugin_mobile::icloud_read(app, &rel)
                 .await
                 .map_err(|e| anyhow!("{e}"))?,
@@ -827,31 +1297,274 @@ impl SyncStorage<'_> {
     }
 
     async fn write_episode(&mut self, bundle: &EpisodeSyncBundle) -> Result<()> {
-        let text = serde_json::to_string_pretty(bundle)?;
         let rel = format!("episodes/{}.json", bundle.episode_id);
         match self {
-            SyncStorage::IosICloud { app } => tauri_plugin_mobile::icloud_write(app, &rel, &text)
-                .await
-                .map_err(|e| anyhow!("{e}")),
-            SyncStorage::LocalFolder { dir } => write_local_file(dir, &rel, text.as_bytes()),
+            SyncStorage::Cloud { base_url, keys } => {
+                let bytes = serde_json::to_vec(bundle)?;
+                let wire = encrypt_cloud_blob(
+                    &keys.enc_key,
+                    &cloud_episode_aad(&keys.space_id, &bundle.episode_id),
+                    &bytes,
+                )?;
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, bundle.episode_id);
+                cloud_put_bytes(&url, &keys.auth_token, wire).await
+            }
+            SyncStorage::IosICloud { app } => {
+                let text = serde_json::to_string_pretty(bundle)?;
+                tauri_plugin_mobile::icloud_write(app, &rel, &text)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))
+            }
+            SyncStorage::LocalFolder { dir } => {
+                let text = serde_json::to_string_pretty(bundle)?;
+                write_local_file(dir, &rel, text.as_bytes())
+            }
             SyncStorage::WebDav {
                 root_dirs,
                 base_dir_url,
                 user,
                 pass,
+                root_dirs_ready,
                 episodes_dir_ready,
             } => {
+                let text = serde_json::to_string_pretty(bundle)?;
                 let (ep_dir, file_url, tmp_url) = webdav_episode_urls(base_dir_url, &bundle.episode_id);
                 if !*episodes_dir_ready {
-                    let mut all_dirs = root_dirs.to_vec();
-                    all_dirs.push(ep_dir);
-                    webdav_ensure_dirs(&all_dirs, user, pass).await?;
+                    let mut dirs_to_ensure = if *root_dirs_ready { Vec::new() } else { root_dirs.to_vec() };
+                    dirs_to_ensure.push(ep_dir);
+                    webdav_ensure_dirs(&dirs_to_ensure, user, pass).await?;
+                    *root_dirs_ready = true;
                     *episodes_dir_ready = true;
                 }
                 webdav_put_atomic(&file_url, &tmp_url, user, pass, text.into_bytes()).await
             }
         }
     }
+
+    async fn read_ai_config(&self) -> Result<Option<SyncAiConfig>> {
+        let raw = match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, ai_sync::CLOUD_SLOT);
+                match cloud_get_bytes(&url, &keys.auth_token).await? {
+                    Some(wire) => Some(decrypt_cloud_blob(
+                        &keys.enc_key,
+                        &cloud_episode_aad(&keys.space_id, ai_sync::CLOUD_SLOT),
+                        &wire,
+                    )?),
+                    None => None,
+                }
+            }
+            SyncStorage::IosICloud { app } => tauri_plugin_mobile::icloud_read(app, ai_sync::FILE_NAME)
+                .await
+                .map_err(|e| anyhow!("{e}"))?,
+            SyncStorage::LocalFolder { dir } => {
+                let p = dir.join(ai_sync::FILE_NAME);
+                if p.exists() {
+                    Some(tokio::fs::read_to_string(&p).await?)
+                } else {
+                    None
+                }
+            }
+            SyncStorage::WebDav { base_dir_url, user, pass, .. } => {
+                let file_url = format!("{base_dir_url}/{}", ai_sync::FILE_NAME);
+                webdav_get_text(&file_url, user, pass).await?
+            }
+        };
+        let Some(text) = raw else { return Ok(None) };
+        let cfg = serde_json::from_str::<SyncAiConfig>(&text).map_err(|_| anyhow!("同步文件格式无效"))?;
+        Ok(Some(cfg))
+    }
+
+    async fn write_ai_config(&mut self, cfg: &SyncAiConfig) -> Result<()> {
+        match self {
+            SyncStorage::Cloud { base_url, keys } => {
+                let bytes = serde_json::to_vec(cfg)?;
+                let wire = encrypt_cloud_blob(
+                    &keys.enc_key,
+                    &cloud_episode_aad(&keys.space_id, ai_sync::CLOUD_SLOT),
+                    &bytes,
+                )?;
+                let url = format!("{base_url}/api/v1/sync/{}/episodes/{}", keys.space_id, ai_sync::CLOUD_SLOT);
+                cloud_put_bytes(&url, &keys.auth_token, wire).await
+            }
+            SyncStorage::IosICloud { app } => {
+                let text = serde_json::to_string_pretty(cfg)?;
+                tauri_plugin_mobile::icloud_write(app, ai_sync::FILE_NAME, &text)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))
+            }
+            SyncStorage::LocalFolder { dir } => {
+                let text = serde_json::to_string_pretty(cfg)?;
+                write_local_file(dir, ai_sync::FILE_NAME, text.as_bytes())
+            }
+            SyncStorage::WebDav { root_dirs, base_dir_url, user, pass, root_dirs_ready, .. } => {
+                if !*root_dirs_ready {
+                    webdav_ensure_dirs(root_dirs, user, pass).await?;
+                    *root_dirs_ready = true;
+                }
+                let text = serde_json::to_string_pretty(cfg)?;
+                let file_url = format!("{base_dir_url}/{}", ai_sync::FILE_NAME);
+                let tmp_url = format!("{base_dir_url}/{}.tmp", ai_sync::FILE_NAME);
+                webdav_put_atomic(&file_url, &tmp_url, user, pass, text.into_bytes()).await
+            }
+        }
+    }
+}
+
+pub fn is_synced_key_account(account: &str) -> bool {
+    ai_sync::is_synced_key_account(account)
+}
+
+/// The shared part of the settings (ai_sync.rs): what a change to it stamps `sync.ai_updated_at` for.
+pub fn extract_ai_settings(settings: &Value) -> BTreeMap<String, Value> {
+    ai_sync::shared_settings(settings)
+}
+
+fn known_key_accounts(eff_settings: &Value, ledger: &[db::SyncKeyLedger]) -> BTreeSet<String> {
+    let mut accounts: BTreeSet<String> = BTreeSet::new();
+    for &id in BUILTIN_PROVIDER_IDS {
+        accounts.insert(id.to_string());
+    }
+    for &acc in BUILTIN_ASR_ACCOUNTS {
+        accounts.insert(acc.to_string());
+    }
+    for &acc in BUILTIN_TTS_ACCOUNTS {
+        accounts.insert(acc.to_string());
+    }
+    if let Some(obj) = eff_settings.get("providers").and_then(|v| v.as_object()) {
+        for (id, def) in obj {
+            if is_synced_key_account(id) && !ai_sync::is_local_only_provider(id, Some(def)) {
+                accounts.insert(id.clone());
+            }
+        }
+    }
+    if let Some(obj) = eff_settings.get("cloudAsr").and_then(|v| v.as_object()) {
+        for id in obj.keys() {
+            let acc = format!("asr.{id}");
+            if is_synced_key_account(&acc) {
+                accounts.insert(acc);
+            }
+        }
+    }
+    if let Some(obj) = eff_settings.get("ttsServices").and_then(|v| v.as_object()) {
+        for id in obj.keys() {
+            let acc = format!("tts.{id}");
+            if is_synced_key_account(&acc) {
+                accounts.insert(acc);
+            }
+        }
+    }
+    for item in ledger {
+        if is_synced_key_account(&item.account) {
+            accounts.insert(item.account.clone());
+        }
+    }
+    accounts
+}
+
+/// This device's AI-config object, keys included when `with_keys` (the `syncAi` switch covers both).
+fn build_local_ai_config(state: &AppState, eff_settings: &Value, with_keys: bool) -> Result<SyncAiConfig> {
+    let (device_id, ledger, stored_ts) = {
+        let conn = state.db.lock().unwrap();
+        let device_id = crate::install_id(&conn);
+        let ledger = db::list_sync_keys(&conn)?;
+        let ts = db::get_setting(&conn, "sync.ai_updated_at")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        (device_id, ledger, ts)
+    };
+    let settings = extract_ai_settings(eff_settings);
+    let settings_updated_at = if stored_ts > 0 {
+        stored_ts
+    } else if !settings.is_empty() {
+        1
+    } else {
+        0
+    };
+    let mut ledger_map: HashMap<String, &db::SyncKeyLedger> = HashMap::new();
+    for item in &ledger {
+        ledger_map.insert(item.account.clone(), item);
+    }
+    let mut keys = BTreeMap::new();
+    for acc in known_key_accounts(eff_settings, &ledger).into_iter().filter(|_| with_keys) {
+        let val = llm::get_key(&acc).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let meta = ledger_map.get(&acc).copied();
+        if let Some(v) = val {
+            let updated_at = meta
+                .filter(|m| m.deleted_at.is_none())
+                .map(|m| m.updated_at.max(1))
+                .unwrap_or(1);
+            keys.insert(acc, SyncSecretEntry { value: Some(v), updated_at, deleted_at: None });
+        } else if let Some(m) = meta.filter(|m| m.deleted_at.is_some()) {
+            keys.insert(acc, SyncSecretEntry {
+                value: None,
+                updated_at: m.updated_at,
+                deleted_at: m.deleted_at,
+            });
+        }
+    }
+    Ok(SyncAiConfig {
+        version: ai_sync::VERSION,
+        updated_at: now_ms(),
+        device_id,
+        settings,
+        settings_updated_at,
+        keys,
+    })
+}
+
+fn apply_merged_ai_to_local(
+    state: &AppState,
+    local: &SyncAiConfig,
+    merged: &SyncAiConfig,
+) -> Result<(usize, bool)> {
+    let mut updated_keys = 0usize;
+    for (acc, entry) in &merged.keys {
+        if !is_synced_key_account(acc) {
+            continue;
+        }
+        let loc = local.keys.get(acc);
+        if entry.is_deleted() {
+            let del_at = entry.deleted_at.unwrap_or(entry.updated_at);
+            if loc.is_some_and(|l| !l.is_deleted()) {
+                let _ = llm::set_key(acc, "");
+                updated_keys += 1;
+            }
+            let conn = state.db.lock().unwrap();
+            let _ = db::upsert_sync_key(&conn, acc, Some(del_at), del_at);
+        } else if let Some(val) = entry.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let local_val = loc.filter(|l| !l.is_deleted()).and_then(|l| l.value.as_deref());
+            if local_val != Some(val) && llm::set_key(acc, val).is_ok() {
+                updated_keys += 1;
+            }
+            let conn = state.db.lock().unwrap();
+            let _ = db::upsert_sync_key(&conn, acc, None, entry.updated_at);
+        }
+    }
+    {
+        let conn = state.db.lock().unwrap();
+        let _ = db::prune_sync_key_tombstones(&conn, now_ms() - TOMBSTONE_TTL_MS);
+    }
+
+    let mut settings_changed = false;
+    let should_apply_settings = !merged.settings.is_empty()
+        && (merged.settings_updated_at > local.settings_updated_at || (local.settings.is_empty() && merged.settings != local.settings));
+    if should_apply_settings {
+        let mut stored = get_app_settings(state)?;
+        if stored.is_null() {
+            stored = serde_json::json!({});
+        }
+        if let Some(obj) = stored.as_object_mut() {
+            settings_changed = ai_sync::apply_settings(obj, &merged.settings, KNOWN_AI_KEYS);
+            let conn = state.db.lock().unwrap();
+            if settings_changed {
+                let _ = db::set_setting(&conn, "app", &stored.to_string());
+            }
+            let _ = db::set_setting(&conn, "sync.ai_updated_at", &merged.settings_updated_at.to_string());
+        }
+    }
+
+    Ok((updated_keys, settings_changed || updated_keys > 0))
 }
 
 // ---- Local state & orchestrator ---------------------------------------------------------------------
@@ -870,6 +1583,7 @@ fn read_config(state: &AppState) -> Result<(SyncConfig, Value)> {
             auto_sync: true,
             sync_progress: true,
             sync_content: true,
+            sync_ai: true,
             webdav_path: default_webdav_path(),
             ..Default::default()
         }
@@ -888,6 +1602,7 @@ fn load_stored_status(state: &AppState) -> StoredSyncStatus {
 fn save_stored_summary(state: &AppState, summary: &BackendSyncSummary) {
     let mut cur = load_stored_status(state);
     match summary.backend.as_str() {
+        "cloud" => cur.cloud = Some(summary.clone()),
         "icloud" => cur.icloud = Some(summary.clone()),
         "webdav" => cur.webdav = Some(summary.clone()),
         _ => {}
@@ -936,8 +1651,13 @@ pub async fn icloud_status_for_app(app: Option<&tauri::AppHandle>) -> ICloudStat
 pub async fn sync_status(app: Option<&tauri::AppHandle>, state: &AppState) -> Result<SyncStatus> {
     let icloud = icloud_status_for_app(app).await;
     let stored = load_stored_status(state);
+    let cloud_paired = llm::get_key(CLOUD_KEY_ACCOUNT)
+        .and_then(|s| decode_sync_code(&s).ok())
+        .is_some();
     Ok(SyncStatus {
         icloud,
+        cloud_paired,
+        last_cloud: stored.cloud,
         last_icloud: stored.icloud,
         last_webdav: stored.webdav,
     })
@@ -1112,16 +1832,23 @@ async fn apply_merged_to_local(
         }
     }
 
-    let slots = tokio::sync::Semaphore::new(4);
+    let slots = tokio::sync::Semaphore::new(6);
+    let batch_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let fetched = futures_util::future::join_all(to_add.iter().map(|sub| {
         let slots = &slots;
         async move {
-            let _permit = slots.acquire().await;
-            let res = tokio::time::timeout(
-                Duration::from_secs(20),
-                crate::fetch_input(state, &sub.feed_url),
-            )
-            .await;
+            let Ok(_permit) = tokio::time::timeout_at(batch_deadline, slots.acquire()).await else {
+                return (sub, None);
+            };
+            let per_budget = batch_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_secs(8));
+            if per_budget.is_zero() {
+                return (sub, None);
+            }
+            let res = tokio::time::timeout(per_budget, crate::fetch_input(state, &sub.feed_url))
+                .await
+                .ok();
             (sub, res)
         }
     }))
@@ -1130,7 +1857,7 @@ async fn apply_merged_to_local(
     let mut added_shows = 0usize;
     for (sub, res) in fetched {
         let saved = match res {
-            Ok(Ok(Fetched::Show(show, eps))) => crate::store(state, &show, &eps).is_ok(),
+            Some(Ok(Fetched::Show(show, eps))) => crate::store(state, &show, &eps).is_ok(),
             _ => false,
         };
         if !saved {
@@ -1345,6 +2072,7 @@ async fn run_with_storage(
     backend: &str,
     storage: &mut SyncStorage<'_>,
     cfg: &SyncConfig,
+    eff_settings: &Value,
     local: &SyncSnapshot,
     local_bundles: &BTreeMap<String, EpisodeSyncBundle>,
 ) -> Result<(BackendSyncSummary, bool, bool)> {
@@ -1356,7 +2084,7 @@ async fn run_with_storage(
         cfg.sync_content,
         now_ms(),
     );
-    let (added, removed, eps, settings_changed, app_blobs_changed) =
+    let (added, removed, eps, mut settings_changed, app_blobs_changed) =
         apply_merged_to_local(state, local, &merged, cfg.sync_progress, cfg.sync_content).await?;
     let updated_content = if cfg.sync_content {
         let (idx, cnt) = sync_episode_contents(
@@ -1372,11 +2100,40 @@ async fn run_with_storage(
     } else {
         0
     };
-    let needs_write = remote
-        .as_ref()
-        .is_none_or(|r| !snapshots_content_equal(r, &merged));
+    let local_is_empty = local.subscriptions.is_empty()
+        && local.episodes.is_empty()
+        && local.favorites.is_none()
+        && local.notes.is_none()
+        && local.content_index.is_empty();
+    let needs_write = match remote.as_ref() {
+        Some(r) => !snapshots_content_equal(r, &merged),
+        None => !local_is_empty,
+    };
     if needs_write {
         storage.write_snapshot(&merged).await?;
+    }
+    let mut updated_ai = 0usize;
+    let mut ai_uploaded = false;
+    if cfg.sync_ai {
+        let local_ai = build_local_ai_config(state, eff_settings, true)?;
+        let remote_ai = storage.read_ai_config().await?;
+        let merged_ai = ai_sync::merge(&local_ai, remote_ai.as_ref(), now_ms());
+        let (applied_ai, ai_settings_changed) = apply_merged_ai_to_local(state, &local_ai, &merged_ai)?;
+        if applied_ai > 0 || ai_settings_changed {
+            updated_ai = applied_ai.max(usize::from(ai_settings_changed));
+        }
+        if ai_settings_changed {
+            settings_changed = true;
+        }
+        let local_ai_is_empty = local_ai.keys.is_empty() && local_ai.settings_updated_at <= 1;
+        let ai_needs_write = match remote_ai.as_ref() {
+            Some(r) => !ai_sync::same_content(r, &merged_ai),
+            None => !(local_is_empty && local_ai_is_empty),
+        };
+        if ai_needs_write {
+            storage.write_ai_config(&merged_ai).await?;
+            ai_uploaded = true;
+        }
     }
     Ok((
         BackendSyncSummary {
@@ -1386,7 +2143,8 @@ async fn run_with_storage(
             removed_shows: removed,
             updated_episodes: eps,
             updated_content,
-            uploaded: needs_write,
+            updated_ai,
+            uploaded: needs_write || ai_uploaded,
             error: None,
         },
         settings_changed,
@@ -1411,6 +2169,7 @@ async fn run_backend(
                 removed_shows: 0,
                 updated_episodes: 0,
                 updated_content: 0,
+                updated_ai: 0,
                 uploaded: false,
                 error: Some(e.to_string()),
             };
@@ -1421,11 +2180,23 @@ async fn run_backend(
 
     let res: Result<(BackendSyncSummary, bool, bool)> = async {
         match backend {
+            "cloud" => {
+                let saved = llm::get_key(CLOUD_KEY_ACCOUNT)
+                    .ok_or_else(|| anyhow!("请先创建或加入云同步空间"))?;
+                let raw = decode_sync_code(&saved)?;
+                let keys = derive_cloud_keys(&raw);
+                let base_url = effective_cloud_base(&cfg.cloud_url)?;
+                let mut storage = SyncStorage::Cloud {
+                    base_url: &base_url,
+                    keys: &keys,
+                };
+                run_with_storage(state, "cloud", &mut storage, cfg, eff, &local, &local_bundles).await
+            }
             "icloud" => {
                 if !cfg.icloud_dir.trim().is_empty() {
                     let dir = PathBuf::from(cfg.icloud_dir.trim());
                     let mut storage = SyncStorage::LocalFolder { dir: &dir };
-                    return run_with_storage(state, "icloud", &mut storage, cfg, &local, &local_bundles).await;
+                    return run_with_storage(state, "icloud", &mut storage, cfg, eff, &local, &local_bundles).await;
                 }
                 let st = icloud_status_for_app(app).await;
                 if !st.available {
@@ -1436,7 +2207,7 @@ async fn run_backend(
                 }
                 let app_handle = app.ok_or_else(|| anyhow!("当前设备不支持 iCloud 云盘"))?;
                 let mut storage = SyncStorage::IosICloud { app: app_handle };
-                run_with_storage(state, "icloud", &mut storage, cfg, &local, &local_bundles).await
+                run_with_storage(state, "icloud", &mut storage, cfg, eff, &local, &local_bundles).await
             }
             "webdav" => {
                 let (user, pass) = resolve_webdav_creds(&cfg.webdav_username, None)?;
@@ -1447,9 +2218,10 @@ async fn run_backend(
                     base_dir_url: &base_dir_url,
                     user: &user,
                     pass: &pass,
+                    root_dirs_ready: false,
                     episodes_dir_ready: false,
                 };
-                run_with_storage(state, "webdav", &mut storage, cfg, &local, &local_bundles).await
+                run_with_storage(state, "webdav", &mut storage, cfg, eff, &local, &local_bundles).await
             }
             _ => Err(anyhow!("未知的同步方式")),
         }
@@ -1469,6 +2241,7 @@ async fn run_backend(
                 removed_shows: 0,
                 updated_episodes: 0,
                 updated_content: 0,
+                updated_ai: 0,
                 uploaded: false,
                 error: Some(err.to_string()),
             };
@@ -1486,12 +2259,16 @@ pub async fn sync_run(
     let _guard = SYNC_LOCK.lock().await;
     let (cfg, eff) = read_config(state)?;
     let backends: Vec<&str> = match target {
+        Some("cloud") => vec!["cloud"],
         Some("icloud") => vec!["icloud"],
         Some("webdav") => vec!["webdav"],
         Some(_) => return Err(anyhow!("未知的同步方式")),
         None => {
             let mut list = Vec::new();
-            if cfg.icloud_enabled {
+            if cfg.cloud_enabled {
+                list.push("cloud");
+            }
+            if cfg.icloud_enabled && (cfg!(target_os = "ios") || !cfg.icloud_dir.trim().is_empty()) {
                 list.push("icloud");
             }
             if cfg.webdav_enabled {
@@ -1530,6 +2307,7 @@ mod tests {
             db: Mutex::new(conn),
             data: dir.to_path_buf(),
             jobs: Mutex::new(HashMap::new()),
+            pending_urls: Mutex::new(Vec::new()),
         }
     }
 
@@ -1816,6 +2594,7 @@ mod tests {
             base_dir_url: &base_dir_url,
             user: "alice",
             pass: "secret",
+            root_dirs_ready: false,
             episodes_dir_ready: false,
         };
         let mut blobs = BTreeMap::new();
@@ -1838,5 +2617,329 @@ mod tests {
         storage.write_snapshot(&snap).await.unwrap();
         let loaded = storage.read_snapshot().await.unwrap().unwrap();
         assert!(snapshots_content_equal(&snap, &loaded));
+
+        let mut ai_settings = BTreeMap::new();
+        ai_settings.insert("chatProvider".into(), serde_json::json!("deepseek"));
+        let mut ai_keys = BTreeMap::new();
+        ai_keys.insert("deepseek".into(), SyncSecretEntry { value: Some("sk-dav".into()), updated_at: 2100, deleted_at: None });
+        let ai_cfg = SyncAiConfig {
+            version: 2,
+            updated_at: 2100,
+            device_id: "dev-1".into(),
+            settings: ai_settings,
+            settings_updated_at: 2100,
+            keys: ai_keys,
+        };
+        storage.write_ai_config(&ai_cfg).await.unwrap();
+        assert_eq!(storage.read_ai_config().await.unwrap().unwrap(), ai_cfg);
+    }
+
+    #[test]
+    fn merge_ai_configs_lww_keys_tombstones_and_excludes_webdav() {
+        let now = 3_000_000_000_000;
+        let mut loc_settings = BTreeMap::new();
+        loc_settings.insert("chatProvider".into(), serde_json::json!("deepseek"));
+        let mut loc_keys = BTreeMap::new();
+        loc_keys.insert("deepseek".into(), SyncSecretEntry { value: Some("sk-old".into()), updated_at: now - 5000, deleted_at: None });
+        loc_keys.insert("openai".into(), SyncSecretEntry { value: Some("sk-keep".into()), updated_at: now - 1000, deleted_at: None });
+        loc_keys.insert("asr.doubao".into(), SyncSecretEntry { value: Some("dk-1".into()), updated_at: now - 4000, deleted_at: None });
+        let local = SyncAiConfig {
+            version: 2,
+            updated_at: now - 1000,
+            device_id: "dev-a".into(),
+            settings: loc_settings,
+            settings_updated_at: now - 5000,
+            keys: loc_keys,
+        };
+
+        let mut rem_settings = BTreeMap::new();
+        rem_settings.insert("chatProvider".into(), serde_json::json!("anthropic"));
+        let mut rem_keys = BTreeMap::new();
+        rem_keys.insert("deepseek".into(), SyncSecretEntry { value: Some("sk-new".into()), updated_at: now - 2000, deleted_at: None });
+        rem_keys.insert("asr.doubao".into(), SyncSecretEntry { value: None, updated_at: now - 4000, deleted_at: Some(now - 500) });
+        rem_keys.insert("tts.doubao".into(), SyncSecretEntry { value: Some("tts-key".into()), updated_at: now - 500, deleted_at: None });
+        rem_keys.insert(WEBDAV_KEY_ACCOUNT.into(), SyncSecretEntry { value: Some("should-not-sync".into()), updated_at: now, deleted_at: None });
+        let remote = SyncAiConfig {
+            version: 2,
+            updated_at: now - 500,
+            device_id: "dev-b".into(),
+            settings: rem_settings,
+            settings_updated_at: now - 1000,
+            keys: rem_keys,
+        };
+
+        let merged = ai_sync::merge(&local, Some(&remote), now);
+        assert_eq!(merged.settings.get("chatProvider").unwrap(), &serde_json::json!("anthropic"));
+        assert_eq!(merged.keys.get("deepseek").unwrap().value.as_deref(), Some("sk-new"));
+        assert_eq!(merged.keys.get("openai").unwrap().value.as_deref(), Some("sk-keep"));
+        assert!(merged.keys.get("asr.doubao").unwrap().is_deleted());
+        assert_eq!(merged.keys.get("tts.doubao").unwrap().value.as_deref(), Some("tts-key"));
+        assert!(!merged.keys.contains_key(WEBDAV_KEY_ACCOUNT));
+    }
+
+    #[tokio::test]
+    async fn local_folder_ai_config_roundtrip() {
+        let root = std::env::temp_dir().join(format!("subcast-ai-sync-{}", uuid::Uuid::new_v4()));
+        let sync_dir = root.join("cloud");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let state = test_state(&root.join("app"));
+        {
+            let conn = state.db.lock().unwrap();
+            db::set_setting(&conn, "app", r#"{"chatProvider":"anthropic","asrEngine":"doubao","proxy":"http://127.0.0.1:7890"}"#).unwrap();
+            db::set_setting(&conn, "sync.ai_updated_at", "12345").unwrap();
+        }
+        let eff = get_app_settings(&state).unwrap();
+        let local_ai = build_local_ai_config(&state, &eff, false).unwrap();
+        assert_eq!(local_ai.settings.get("chatProvider").unwrap(), &serde_json::json!("anthropic"));
+        assert!(!local_ai.settings.contains_key("proxy"));
+
+        let mut storage = SyncStorage::LocalFolder { dir: &sync_dir };
+        storage.write_ai_config(&local_ai).await.unwrap();
+        let loaded = storage.read_ai_config().await.unwrap().unwrap();
+        assert_eq!(loaded.settings, local_ai.settings);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn empty_local_does_not_overwrite_missing_remote_snapshot() {
+        let base = std::env::temp_dir().join(format!("subcast-empty-guard-{}", uuid::Uuid::new_v4()));
+        let sync_dir = base.join("icloud");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+        let st_empty = test_state(&base.join("empty"));
+        db::set_setting(
+            &st_empty.db.lock().unwrap(),
+            "app",
+            &serde_json::json!({
+                "sync": { "icloudEnabled": true, "icloudDir": sync_dir.to_string_lossy() }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rep = sync_run(None, &st_empty, Some("icloud")).await.unwrap();
+        assert!(rep.results[0].error.is_none());
+        assert!(!rep.results[0].uploaded);
+        assert!(!sync_dir.join(SYNC_FILE_NAME).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ai_quotes_and_chapters_sync_roundtrip() {
+        let base = std::env::temp_dir().join(format!("subcast-quotes-chapters-{}", uuid::Uuid::new_v4()));
+        let sync_dir = base.join("icloud");
+        let st_a = test_state(&base.join("a"));
+        let st_b = test_state(&base.join("b"));
+
+        for st in [&st_a, &st_b] {
+            db::set_setting(
+                &st.db.lock().unwrap(),
+                "app",
+                &serde_json::json!({
+                    "sync": {
+                        "icloudEnabled": true,
+                        "icloudDir": sync_dir.to_string_lossy(),
+                        "syncContent": true
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        {
+            let mut conn = st_a.db.lock().unwrap();
+            db::upsert_show(&conn, &Show { id: "s1".into(), kind: "podcast".into(), title: "S1".into(), feed_url: "https://ex.com/qc.xml".into(), ..Default::default() }).unwrap();
+            db::upsert_episodes(&mut conn, &[Episode { id: "ep_qc".into(), show_id: "s1".into(), guid: "g1".into(), title: "Ep".into(), ..Default::default() }]).unwrap();
+            db::set_blob(&conn, "ep_qc", "ai-quotes", r#"[{"start":10,"zh":"金句"}]"#).unwrap();
+            db::set_blob(&conn, "ep_qc", "ai-chapters", r#"[{"start":0,"title":"开场"}]"#).unwrap();
+        }
+
+        let r_a = sync_run(None, &st_a, Some("icloud")).await.unwrap();
+        assert!(r_a.results[0].error.is_none());
+        let r_b = sync_run(None, &st_b, Some("icloud")).await.unwrap();
+        assert_eq!(r_b.results[0].updated_content, 1);
+        let conn_b = st_b.db.lock().unwrap();
+        assert_eq!(db::get_blob(&conn_b, "ep_qc", "ai-quotes").unwrap().as_deref(), Some(r#"[{"start":10,"zh":"金句"}]"#));
+        assert_eq!(db::get_blob(&conn_b, "ep_qc", "ai-chapters").unwrap().as_deref(), Some(r#"[{"start":0,"title":"开场"}]"#));
+        drop(conn_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn webdav_trailing_slash_redirect_and_caches_mkcol() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}/dav");
+        let files: std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Default::default();
+        let files_srv = files.clone();
+        let mkcol_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mkcol_srv = mkcol_count.clone();
+
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let method = req.method().as_str().to_string();
+                let path = req.url().to_string();
+                match method.as_str() {
+                    "PROPFIND" => {
+                        assert!(path.ends_with('/'), "PROPFIND collection must end with /: {path}");
+                        let _ = req.respond(tiny_http::Response::empty(207));
+                    }
+                    "MKCOL" => {
+                        assert!(path.ends_with('/'), "MKCOL collection must end with /: {path}");
+                        mkcol_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if path == "/dav/SubCast/" {
+                            let _ = req.respond(tiny_http::Response::empty(301));
+                        } else {
+                            let _ = req.respond(tiny_http::Response::empty(201));
+                        }
+                    }
+                    "GET" => {
+                        let data = files_srv.lock().unwrap().get(&path).cloned();
+                        match data {
+                            Some(bytes) => { let _ = req.respond(tiny_http::Response::from_data(bytes).with_status_code(200)); }
+                            None => { let _ = req.respond(tiny_http::Response::empty(404)); }
+                        }
+                    }
+                    "PUT" => {
+                        let mut buf = Vec::new();
+                        let _ = req.as_reader().read_to_end(&mut buf);
+                        files_srv.lock().unwrap().insert(path, buf);
+                        let _ = req.respond(tiny_http::Response::empty(201));
+                    }
+                    "MOVE" => {
+                        let dest = req.headers().iter().find(|h| h.field.equiv("Destination")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                        let dest_path = dest.split_once(&format!("http://{addr}")).map(|(_, p)| p.to_string()).unwrap_or(dest);
+                        let mut map = files_srv.lock().unwrap();
+                        if let Some(bytes) = map.remove(&path) {
+                            map.insert(dest_path, bytes);
+                            let _ = req.respond(tiny_http::Response::empty(204));
+                        } else {
+                            let _ = req.respond(tiny_http::Response::empty(404));
+                        }
+                    }
+                    _ => { let _ = req.respond(tiny_http::Response::empty(405)); }
+                }
+            }
+        });
+
+        let (root_dirs, _, _) = webdav_urls(&base_url, "/SubCast").unwrap();
+        let base_dir_url = root_dirs.last().unwrap().clone();
+        let mut storage = SyncStorage::WebDav {
+            root_dirs: &root_dirs,
+            base_dir_url: &base_dir_url,
+            user: "alice",
+            pass: "secret",
+            root_dirs_ready: false,
+            episodes_dir_ready: false,
+        };
+        let snap = SyncSnapshot {
+            version: 2, updated_at: 1000, device_id: "d1".into(), subscriptions: vec![],
+            episodes: BTreeMap::new(), favorites: None, notes: None, content_index: BTreeMap::new(),
+        };
+        storage.write_snapshot(&snap).await.unwrap();
+        let mut blobs = BTreeMap::new();
+        blobs.insert("summary".into(), SyncBlobEntry { data: "ok".into(), updated_at: 100 });
+        storage.write_episode(&EpisodeSyncBundle { episode_id: "ep1".into(), blobs }).await.unwrap();
+        storage.write_episode(&EpisodeSyncBundle { episode_id: "ep2".into(), blobs: BTreeMap::new() }).await.unwrap();
+        storage.write_ai_config(&SyncAiConfig {
+            version: 2, updated_at: 1000, device_id: "d1".into(), settings: BTreeMap::new(), settings_updated_at: 0, keys: BTreeMap::new(),
+        }).await.unwrap();
+
+        // /dav/SubCast/ once + /dav/SubCast/episodes/ once = 2 MKCOL calls across 4 writes.
+        assert_eq!(mkcol_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_e2ee_roundtrip_and_excludes_cloud_key() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let base_url = format!("http://{addr}");
+        let blobs_srv: std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> = Default::default();
+        let blobs_map = blobs_srv.clone();
+
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let auth_ok = req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str().starts_with("Bearer "));
+                if !auth_ok {
+                    let _ = req.respond(tiny_http::Response::empty(401));
+                    continue;
+                }
+                let method = req.method().as_str().to_string();
+                let path = req.url().to_string();
+                match method.as_str() {
+                    "GET" => {
+                        let data = blobs_map.lock().unwrap().get(&path).cloned();
+                        match data {
+                            Some(bytes) => { let _ = req.respond(tiny_http::Response::from_data(bytes).with_status_code(200)); }
+                            None => { let _ = req.respond(tiny_http::Response::empty(404)); }
+                        }
+                    }
+                    "PUT" => {
+                        let mut buf = Vec::new();
+                        let _ = req.as_reader().read_to_end(&mut buf);
+                        blobs_map.lock().unwrap().insert(path, buf);
+                        let _ = req.respond(tiny_http::Response::empty(200));
+                    }
+                    _ => { let _ = req.respond(tiny_http::Response::empty(405)); }
+                }
+            }
+        });
+
+        let mut raw_key = [0u8; SYNC_KEY_LEN];
+        for (i, b) in raw_key.iter_mut().enumerate() { *b = (i as u8) + 1; }
+        let code = encode_sync_code(&raw_key);
+        let (parsed_raw, parsed_url) = parse_pairing_input(&format!("subcast://sync?k={code}&u={}", urlencoding::encode(&base_url))).unwrap();
+        assert_eq!(parsed_raw, raw_key);
+        assert_eq!(parsed_url.as_deref(), Some(base_url.as_str()));
+
+        let keys = derive_cloud_keys(&raw_key);
+        let mut storage_a = SyncStorage::Cloud { base_url: &base_url, keys: &keys };
+        let snap = SyncSnapshot {
+            version: 2, updated_at: 1000, device_id: "dev-a".into(),
+            subscriptions: vec![sub("https://ex.com/cloud.xml", 1000, None)],
+            episodes: BTreeMap::new(), favorites: None, notes: None, content_index: BTreeMap::new(),
+        };
+        storage_a.write_snapshot(&snap).await.unwrap();
+        let mut ep_blobs = BTreeMap::new();
+        ep_blobs.insert("summary".into(), SyncBlobEntry { data: "Cloud Guide".into(), updated_at: 1200 });
+        storage_a.write_episode(&EpisodeSyncBundle { episode_id: "ep_c1".into(), blobs: ep_blobs }).await.unwrap();
+
+        let mut ai_keys = BTreeMap::new();
+        ai_keys.insert("deepseek".into(), SyncSecretEntry { value: Some("sk-test".into()), updated_at: 1300, deleted_at: None });
+        ai_keys.insert(CLOUD_KEY_ACCOUNT.into(), SyncSecretEntry { value: Some(code.clone()), updated_at: 1300, deleted_at: None });
+        let merged_ai = ai_sync::merge(
+            &SyncAiConfig { version: 2, updated_at: 1300, device_id: "dev-a".into(), settings: BTreeMap::new(), settings_updated_at: 0, keys: ai_keys },
+            None,
+            1300,
+        );
+        assert!(!merged_ai.keys.contains_key(CLOUD_KEY_ACCOUNT));
+        storage_a.write_ai_config(&merged_ai).await.unwrap();
+
+        // Verify stored bytes are encrypted (do not contain plaintext JSON).
+        let stored_snap = blobs_srv.lock().unwrap().get(&format!("/api/v1/sync/{}/snapshot", keys.space_id)).unwrap().clone();
+        assert!(!String::from_utf8_lossy(&stored_snap).contains("https://ex.com/cloud.xml"));
+
+        let storage_b = SyncStorage::Cloud { base_url: &base_url, keys: &keys };
+        let loaded_snap = storage_b.read_snapshot().await.unwrap().unwrap();
+        assert!(snapshots_content_equal(&snap, &loaded_snap));
+        let loaded_ep = storage_b.read_episode("ep_c1").await.unwrap().unwrap();
+        assert_eq!(loaded_ep.blobs["summary"].data, "Cloud Guide");
+        let loaded_ai = storage_b.read_ai_config().await.unwrap().unwrap();
+        assert_eq!(loaded_ai.keys["deepseek"].value.as_deref(), Some("sk-test"));
+    }
+
+    #[tokio::test]
+    async fn non_ios_auto_sync_skips_unconfigured_icloud() {
+        let base = std::env::temp_dir().join(format!("subcast-skip-icloud-{}", uuid::Uuid::new_v4()));
+        let st = test_state(&base);
+        db::set_setting(
+            &st.db.lock().unwrap(),
+            "app",
+            &serde_json::json!({ "sync": { "icloudEnabled": true, "icloudDir": "" } }).to_string(),
+        )
+        .unwrap();
+        let rep = sync_run(None, &st, None).await.unwrap();
+        if !cfg!(target_os = "ios") {
+            assert!(rep.results.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

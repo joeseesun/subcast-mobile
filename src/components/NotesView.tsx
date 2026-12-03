@@ -39,9 +39,10 @@ function NoteGroup({ notes, onMenu }: { notes: Note[]; onMenu: (n: Note) => void
     {[...notes].sort((a, b) => a.time - b.time).map((n) => <div key={n.id} className="note-card" role="button" tabIndex={0}
       onClick={() => { selectionFeedback(); void playNote(n); }} onKeyDown={(e) => e.key === "Enter" && void playNote(n)}>
       <div className="note-card-head">
-        <span className="note-time">{clock(n.time)}</span>
+        <span className="note-time">{n.end && n.end > n.time + 1 ? `${clock(n.time)}–${clock(n.end)}` : clock(n.time)}</span>
         <button className="note-del" aria-label={t("更多")} aria-haspopup="dialog" onClick={(e) => { e.stopPropagation(); selectionFeedback(); onMenu(n); }}><BrandGlyph name="more" size={18} /></button>
       </div>
+      {n.summary && <p className="note-summary">{n.summary}</p>}
       <div className="note-text">
         {n.zh && <p className="note-zh">{n.zh}</p>}
         {n.orig && <p className={n.zh ? "note-orig" : "note-zh"}>{n.orig}</p>}
@@ -91,6 +92,7 @@ export function NotesView() {
     {active && (
       <MobileSheet title={clock(active.time)} onClose={() => setActive(null)} className="line-sheet">
         <blockquote className="line-quote">
+          {active.summary && <p className="note-summary sheet">{active.summary}</p>}
           {active.zh && <p className="zh">{active.zh}</p>}
           {active.orig && <p className={active.zh ? "orig" : "zh"}>{active.orig}</p>}
         </blockquote>

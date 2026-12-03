@@ -3,7 +3,11 @@ import { STORE } from "./edition";
 import { t, tk, type LangSetting } from "./i18n";
 import { MIMO_PLAN_BASE_URL, MIMO_PLAN_ID, MIMO_PLAN_KEY_URL, MIMO_PLAN_NAME } from "./mimo";
 
+export type ThemeSetting = "auto" | "light" | "dark";
+
 export interface SyncSettings {
+  cloudEnabled: boolean;
+  cloudUrl: string;
   icloudEnabled: boolean;
   icloudDir: string;
   webdavEnabled: boolean;
@@ -13,6 +17,7 @@ export interface SyncSettings {
   autoSync: boolean;
   syncProgress: boolean;
   syncContent: boolean;
+  syncAi: boolean;
 }
 
 export interface Settings {
@@ -38,24 +43,37 @@ export interface Settings {
   /** Shortcuts the listener changed (Settings › 快捷键); the rest use the defaults in lib/shortcuts.ts. */
   /** Reading: subtitle size step, font, video subtitle look, Q&A text size, the next line on audio, skips, auto-next. */
   subtitleSize?: "s" | "m" | "l" | "xl";
+  subtitleScale?: number;
+  subtitleOrigScale?: number;
+  subtitleLift?: number;
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
+  videoCaptions?: boolean;
   chatSize?: "m" | "l";
   /** 精读 reading: typeface (a poster font id, or "system" for the system sans), size in px, line spacing, paper. */
   readFont?: "system" | "sys" | "serif" | "kai" | "song" | "sans";
   readSize?: number;
   readLeading?: "tight" | "normal" | "loose";
   readPaper?: "plain" | "paper";
+  audioCaptions?: boolean;
   audioNextLine?: boolean;
   skipBack?: number;
   /** The speed last chosen for each show (show id → rate), applied when one of its episodes loads. */
   showRates?: Record<string, number>;
+  /** Per-show auto-skip intro and outro in seconds. */
+  showSkips?: Record<string, { intro?: number; outro?: number }>;
   skipForward?: number;
   autoNext?: boolean;
+  /** Prefer audio for newly loaded episodes, without changing manual choices for the current episode. */
+  audioOnlyByDefault: boolean;
+  /** Transcript-aware silence trimming & vocal boost during playback, plus auto-cleaning cached audio on finish. */
+  voiceBoost?: boolean;
+  autoCacheClean?: boolean;
   shortcuts?: Partial<Record<import("./shortcuts").ActionId, string[]>>;
   /** The local agent SubCast switched in on its own (shown as such in settings). */
   autoPicked?: string;
   subtitleMode: "bilingual" | "original" | "translation";
+  subtitleOrder?: "zh-first" | "orig-first";
   playbackRate: number;
   /** "local", or the id of a cloud transcription service. */
   asrEngine: string;
@@ -71,6 +89,8 @@ export interface Settings {
   ttsResource: string;
   /** The chat model picked in the chat box; "" means the chat provider's own model. */
   chatModel: string;
+  /** How much hidden reasoning to allow for reasoning models ("off" disables it where supported). */
+  thinkingMode?: "off" | "auto" | "high";
   /** A standing instruction added to every question. */
   chatPrompt: string;
   chatPromptOn: boolean;
@@ -78,6 +98,8 @@ export interface Settings {
   quickPrompts: QuickPrompt[] | null;
   /** Interface language; "auto" follows the system. */
   uiLang: LangSetting;
+  /** Appearance mode; "auto" follows the system. */
+  theme?: ThemeSetting;
   /** Show the "subscribe on YouTube" links for shows that have an official channel. */
   /** Download new versions in the background; they install on the next restart. */
   autoUpdate: boolean;
@@ -192,6 +214,8 @@ export const VOICES: [string, string][] = [
 ];
 
 export const DEFAULT_SYNC: SyncSettings = {
+  cloudEnabled: false,
+  cloudUrl: "",
   icloudEnabled: false,
   icloudDir: "",
   webdavEnabled: false,
@@ -201,6 +225,7 @@ export const DEFAULT_SYNC: SyncSettings = {
   autoSync: true,
   syncProgress: true,
   syncContent: true,
+  syncAi: true,
 };
 
 export const DEFAULTS: Settings = {
@@ -216,8 +241,14 @@ export const DEFAULTS: Settings = {
   autoTranslate: true,
   translateQuality: "fast",
   useShowNotes: true,
+  autoNext: true,
+  voiceBoost: false,
+  autoCacheClean: false,
+  audioCaptions: true,
+  videoCaptions: true,
   subtitleMode: "bilingual",
   playbackRate: 1,
+  audioOnlyByDefault: false,
   asrEngine: "deepseek",
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   ttsEngine: "",
@@ -226,10 +257,12 @@ export const DEFAULTS: Settings = {
   ttsVoice: "zh_female_vv_uranus_bigtts",
   ttsResource: "seed-tts-2.0",
   chatModel: "",
+  thinkingMode: "off",
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
   uiLang: "auto",
+  theme: "auto",
   autoUpdate: true,
   homeBannerHidden: false,
   shareTranscripts: !STORE,

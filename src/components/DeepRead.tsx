@@ -6,6 +6,8 @@ import { ReadPrefsButton } from "./ReadPrefs";
 import { ExportArticlePDF } from "./ExportArticlePDF";
 import { markSentences } from "../lib/sentences";
 import { useReadAlong } from "../lib/readAlong";
+import { selectionFeedback } from "../lib/feedback";
+import { episodePlatformLinks } from "../lib/sourceLinks";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type Episode } from "../lib/api";
 import { useStore } from "../store";
@@ -27,7 +29,10 @@ function sanitize(html: string): string {
       const t = c.getAttribute("data-t");
       for (const a of Array.from(c.attributes)) c.removeAttribute(a.name);
       if (c.tagName === "A" && href && /^https?:/.test(href)) c.setAttribute("href", href);
-      if (t && /^[\d:]+$/.test(t)) { c.setAttribute("data-t", t); c.setAttribute("class", "ts"); }
+      if (t && /^[\d:]+$/.test(t)) {
+        c.setAttribute("data-t", t);
+        c.setAttribute("class", /^H[2-4]$/.test(c.tagName) ? "ts-heading" : "ts");
+      }
     }
   };
   walk(doc.body.firstElementChild!);
@@ -59,6 +64,7 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
   const readingHere = useReadAlong((s) => s.owner === owner);
   if (html === undefined) return <SkeletonArticle />;
   if (!html) return <>{children}</>;
+  const platformUrl = episodePlatformLinks(ep)[0]?.url ?? ep.link;
   return (
     <div className="deep-read">
       <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
@@ -67,7 +73,7 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
         <ReadAlongControls owner={owner} sentences={marked.sentences} />
         <ReadPrefsButton />
         <ExportArticlePDF title={`${ep.title} · ${t("精读")}`} content={() => sanitized} compact />
-        {ep.link && <button className="icon-btn" title={t("在网页中打开")} onClick={() => openUrl(ep.link!)}><ExternalLink size={14} /></button>}
+        {platformUrl && <button className="icon-btn" title={t("在原平台查看")} onClick={() => openUrl(platformUrl)}><ExternalLink size={14} /></button>}
       </div>
       <article
         ref={article}
@@ -81,7 +87,12 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
           if (reading.onClick(e)) return;
           const el = e.target as HTMLElement;
           const ts = el.closest<HTMLElement>("[data-t]");
-          if (ts) { useStore.getState().player?.seek(seconds(ts.dataset.t!)); return; }
+          if (ts) {
+            selectionFeedback();
+            useStore.getState().player?.seek(seconds(ts.dataset.t!));
+            useStore.getState().notify(t("已跳转到原声 {time}", { time: ts.dataset.t! }));
+            return;
+          }
           const a = el.closest("a");
           if (a?.href) { e.preventDefault(); void openUrl(a.href); }
         }}

@@ -3,8 +3,33 @@
 import { useEffect } from "react";
 import { useStore } from "../store";
 import { POSTER_FONTS, loadCss } from "./poster";
+import type { Settings } from "./settings";
 
 export const SUB_SCALE = { s: 0.86, m: 1, l: 1.18, xl: 1.38 } as const;
+export const SCALE_MIN = 0.7;
+export const SCALE_MAX = 2;
+export const LIFT_MIN = -4;
+export const LIFT_MAX = 70;
+const clampScale = (n: number) => Math.round(Math.min(SCALE_MAX, Math.max(SCALE_MIN, n)) * 20) / 20;
+const clampLift = (n: number) => Math.round(Math.min(LIFT_MAX, Math.max(LIFT_MIN, n)));
+
+export const subScale = (s: Pick<Settings, "subtitleSize" | "subtitleScale">) => clampScale(s.subtitleScale ?? SUB_SCALE[s.subtitleSize ?? "m"]);
+export const origScale = (s: Pick<Settings, "subtitleSize" | "subtitleScale" | "subtitleOrigScale">) => clampScale(s.subtitleOrigScale ?? subScale(s));
+export const subLift = (s: Pick<Settings, "subtitleLift">) => clampLift(s.subtitleLift ?? 0);
+
+export function setSubScale(value: number) {
+  void useStore.getState().saveSettings({ subtitleScale: clampScale(value) });
+}
+export function setOrigScale(value: number) {
+  void useStore.getState().saveSettings({ subtitleOrigScale: clampScale(value) });
+}
+export function setSubLift(value: number) {
+  void useStore.getState().saveSettings({ subtitleLift: clampLift(value) });
+}
+export function resetSubtitleTuning() {
+  void useStore.getState().saveSettings({ subtitleScale: undefined, subtitleOrigScale: undefined, subtitleSize: "m", subtitleLift: 0 });
+}
+
 /** Subtitle fonts: the system's, or the poster's open-source ones (loaded from a CDN when picked). */
 export const SUB_FONTS = { system: "", serif: "serif", kai: "kai", sans: "sans" } as const;
 
@@ -15,7 +40,9 @@ export function useReadingSettings() {
   const s = useStore((x) => x.settings);
   useEffect(() => {
     const root = document.documentElement.style;
-    root.setProperty("--sub-scale", String(SUB_SCALE[s.subtitleSize ?? "m"]));
+    root.setProperty("--sub-scale", String(subScale(s)));
+    root.setProperty("--sub-orig-scale", String(origScale(s)));
+    root.setProperty("--sub-lift", `${subLift(s)}%`);
     root.setProperty("--chat-scale", s.chatSize === "l" ? "1.12" : "1");
     const f = POSTER_FONTS.find((x) => x.id === SUB_FONTS[s.subtitleFont ?? "sans"]);
     if (f?.css) void loadCss(f.css).catch(() => {});
@@ -37,5 +64,5 @@ export function useReadingSettings() {
     root.setProperty("--read-size", `${s.readSize ?? READ_SIZE.base}px`);
     root.setProperty("--read-leading", String(READ_LEADING[s.readLeading ?? "normal"]));
     document.documentElement.dataset.readPaper = s.readPaper ?? "plain";
-  }, [s.subtitleSize, s.subtitleFont, s.subtitleLook, s.chatSize, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper]);
+  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.chatSize, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper]);
 }

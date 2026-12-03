@@ -16,6 +16,13 @@ Share sheet and now-playing controls
 - `allow-present-settings-index`
 - `allow-pick-text-file`
 - `allow-save-photo`
+- `allow-set-appearance`
+- `allow-read-text-file`
+- `allow-detect-clipboard-url`
+- `allow-read-clipboard-text`
+- `allow-take-pending-urls`
+- `allow-check-update`
+- `allow-install-update`
 - `allow-register-listener`
 - `allow-remove-listener`
 
@@ -27,6 +34,32 @@ Share sheet and now-playing controls
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`mobile:allow-check-update`
+
+</td>
+<td>
+
+Enables the check_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-check-update`
+
+</td>
+<td>
+
+Denies the check_update command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -50,6 +83,32 @@ Enables the clear_now_playing command without any pre-configured scope.
 <td>
 
 Denies the clear_now_playing command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-detect-clipboard-url`
+
+</td>
+<td>
+
+Enables the detect_clipboard_url command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-detect-clipboard-url`
+
+</td>
+<td>
+
+Denies the detect_clipboard_url command without any pre-configured scope.
 
 </td>
 </tr>
@@ -102,6 +161,32 @@ Enables the insets command without any pre-configured scope.
 <td>
 
 Denies the insets command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-install-update`
+
+</td>
+<td>
+
+Enables the install_update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-install-update`
+
+</td>
+<td>
+
+Denies the install_update command without any pre-configured scope.
 
 </td>
 </tr>
@@ -206,6 +291,58 @@ Enables the present_settings_index command without any pre-configured scope.
 <td>
 
 Denies the present_settings_index command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-read-clipboard-text`
+
+</td>
+<td>
+
+Enables the read_clipboard_text command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-read-clipboard-text`
+
+</td>
+<td>
+
+Denies the read_clipboard_text command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-read-text-file`
+
+</td>
+<td>
+
+Enables the read_text_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-read-text-file`
+
+</td>
+<td>
+
+Denies the read_text_file command without any pre-configured scope.
 
 </td>
 </tr>
@@ -343,6 +480,32 @@ Denies the selection_feedback command without any pre-configured scope.
 <tr>
 <td>
 
+`mobile:allow-set-appearance`
+
+</td>
+<td>
+
+Enables the set_appearance command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-set-appearance`
+
+</td>
+<td>
+
+Denies the set_appearance command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `mobile:allow-share`
 
 </td>
@@ -362,6 +525,32 @@ Enables the share command without any pre-configured scope.
 <td>
 
 Denies the share command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:allow-take-pending-urls`
+
+</td>
+<td>
+
+Enables the take_pending_urls command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile:deny-take-pending-urls`
+
+</td>
+<td>
+
+Denies the take_pending_urls command without any pre-configured scope.
 
 </td>
 </tr>

@@ -1,11 +1,17 @@
 package ai.qiaomu.subcast.mobile
 
+import ai.qiaomu.subcast.mobileplugin.MobilePlugin
+import ai.qiaomu.subcast.mobileplugin.PlaybackService
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ActionMode
 import android.view.Menu
 import android.view.MenuItem
@@ -31,6 +37,9 @@ class MainActivity : TauriActivity() {
   private var appWebView: WebView? = null
   private var videoFullscreen = false
   @Volatile private var editingText = false
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var pendingBackgroundResume = false
+  private var backgroundResumeRunnable: Runnable? = null
 
   // App handles in-page back navigation (sheets, dialogs, episode/show history) instead of WebView history.
   override val handleBackNavigation: Boolean = false
@@ -117,6 +126,8 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
     )
     super.onCreate(savedInstanceState)
+    PlaybackService.onCancelBackgroundResume = { cancelBackgroundWebViewResume() }
+    handleIncomingIntent(intent)
 
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
@@ -138,6 +149,99 @@ class MainActivity : TauriActivity() {
         }
       }
     })
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleIncomingIntent(intent)
+  }
+
+  private fun handleIncomingIntent(intent: Intent?) {
+    if (intent == null) return
+    when (intent.action) {
+      Intent.ACTION_VIEW -> {
+        intent.data?.toString()?.let { MobilePlugin.pushIncomingUrl(it) }
+      }
+      Intent.ACTION_SEND -> {
+        val stream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+          @Suppress("DEPRECATION")
+          intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        }
+        if (stream != null) {
+          MobilePlugin.pushIncomingUrl(stream.toString())
+          return
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return
+        val match = Regex("(https?|feed|feeds|itpc|pcast|podcast|podcasts|subcast)://\\S+", RegexOption.IGNORE_CASE).find(sharedText)
+        val rawUrl = (match?.value ?: sharedText)
+          .trimEnd('。', '，', '、', '；', '：', '！', '？', '）', '】', '》', '」', '』', ')', ']', '}', ',', '.', ';', '"', '\'')
+        if (rawUrl.isNotEmpty()) {
+          MobilePlugin.pushIncomingUrl(rawUrl)
+        }
+      }
+    }
+  }
+
+  private fun cancelBackgroundWebViewResume() {
+    pendingBackgroundResume = false
+    backgroundResumeRunnable?.let { mainHandler.removeCallbacks(it) }
+    backgroundResumeRunnable = null
+  }
+
+  private fun scheduleBackgroundWebViewResume(delayMs: Long) {
+    backgroundResumeRunnable?.let { mainHandler.removeCallbacks(it) }
+    val runnable = Runnable {
+      backgroundResumeRunnable = null
+      if (!pendingBackgroundResume) return@Runnable
+      pendingBackgroundResume = false
+      appWebView?.onResume()
+      appWebView?.resumeTimers()
+      MobilePlugin.instance?.resumeWebViewAfterBackground()
+    }
+    backgroundResumeRunnable = runnable
+    mainHandler.postDelayed(runnable, delayMs)
+  }
+
+  override fun onPause() {
+    val keepWebView = PlaybackService.shouldKeepWebViewActive()
+    if (keepWebView) {
+      pendingBackgroundResume = true
+      PlaybackService.beginBackgroundTransition(3_500L)
+      MobilePlugin.instance?.prepareWebViewBackgroundTransition()
+    } else {
+      cancelBackgroundWebViewResume()
+    }
+    super.onPause()
+    if (pendingBackgroundResume) {
+      scheduleBackgroundWebViewResume(450L)
+    }
+  }
+
+  override fun onStop() {
+    super.onStop()
+    if (pendingBackgroundResume) {
+      scheduleBackgroundWebViewResume(250L)
+    }
+  }
+
+  override fun onResume() {
+    val shouldResume = pendingBackgroundResume
+    cancelBackgroundWebViewResume()
+    PlaybackService.endBackgroundTransition()
+    super.onResume()
+    appWebView?.resumeTimers()
+    if (shouldResume) {
+      MobilePlugin.instance?.resumeWebViewAfterBackground()
+    }
+  }
+
+  override fun onDestroy() {
+    cancelBackgroundWebViewResume()
+    PlaybackService.onCancelBackgroundResume = null
+    super.onDestroy()
   }
 
   override fun onWebViewCreate(webView: WebView) {

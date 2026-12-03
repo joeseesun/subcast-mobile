@@ -17,6 +17,7 @@ struct GlassDockState: Decodable, Equatable {
     let isLoading: Bool
     let canPlay: Bool
     let progress: Double
+    let queueLabel: String?
   }
 
   let visible: Bool
@@ -184,12 +185,22 @@ private struct Dock: View {
           if player.isLoading { ProgressView().controlSize(.small) }
           else { Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 19, weight: .semibold)) }
         }
-        .frame(width: 46, height: 46)
+        .frame(width: 42, height: 46)
         .contentShape(.circle)
       }
       .buttonStyle(.plain)
       .disabled(!player.canPlay)
       .accessibilityLabel(player.playLabel)
+
+      Button { action("queue", player.id) } label: {
+        Image(systemName: "list.bullet")
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(.secondary)
+          .frame(width: 38, height: 46)
+          .contentShape(.circle)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(player.queueLabel ?? "播放列表")
     }
     .padding(.leading, 9)
     .padding(.trailing, 6)

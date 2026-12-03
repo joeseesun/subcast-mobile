@@ -40,11 +40,14 @@ export function setLang(setting: LangSetting | undefined) {
 }
 
 export const lang = () => current;
+/** Target Chinese script variant for transcripts, translations, and shared guides. */
+export const targetZh = (): "zh-CN" | "zh-TW" => (current === "zh-TW" ? "zh-TW" : "zh-CN");
 /** Chinese interfaces get machine-translated titles and notes; others show the originals. */
 export const isChineseUi = () => current === "zh-CN" || current === "zh-TW";
 
 /** Shortcut labels are written with ⌘; Windows and Linux show Ctrl+ instead. */
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+export const IS_ANDROID = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 export const kbd = (s: string) => (IS_MAC ? s : s.replace(/⌘/g, "Ctrl+"));
 const fill = (s: string, vars?: Record<string, string | number>) =>
   kbd(vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s);

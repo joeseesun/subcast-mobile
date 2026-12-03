@@ -3,6 +3,7 @@ import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { useShallow } from "zustand/react/shallow";
 import { useStore } from "../store";
 import { IS_MAC, t, useLang } from "../lib/i18n";
+import { useLibrary } from "../lib/library";
 import { useZh } from "../lib/zh";
 import { showName } from "../lib/picks";
 import { MiniPlayer } from "./Chrome";
@@ -10,7 +11,7 @@ import { MobileNav, mobileTabs, selectedRoot, switchRoot, type Root } from "./Mo
 
 const modalSelector = '[aria-modal="true"], .mobile-sheet[open]';
 
-type DockAction = { action: "tab" | "open" | "play"; id: string };
+type DockAction = { action: "tab" | "open" | "play" | "queue"; id: string };
 
 function useDockCovered() {
   const [covered, setCovered] = useState(false);
@@ -61,7 +62,7 @@ export function MobileDock() {
   const [ready, setReady] = useState(false);
   const [native, setNative] = useState(false);
   const queue = useRef(Promise.resolve());
-  const mini = current && (!current.videoId || systemVideo) && !(view.kind === "episode" && view.id === current.id) ? current : null;
+  const mini = current && (!current.videoId || systemVideo) && view.kind !== "research" && !(view.kind === "episode" && view.id === current.id) ? current : null;
   const translated = useZh(mini?.title);
 
   useEffect(() => {
@@ -72,6 +73,10 @@ export function MobileDock() {
       const state = useStore.getState();
       if (action === "tab" && mobileTabs.some((tab) => tab.id === id) && state.view.kind !== "episode") {
         switchRoot(id as Root);
+      }
+      if (action === "queue") {
+        useLibrary.getState().setQueueOpen(true);
+        return;
       }
       if (state.current?.id !== id) return;
       if (action === "play") state.player?.toggle();
@@ -86,7 +91,7 @@ export function MobileDock() {
 
   const state = JSON.stringify({
     visible: !covered,
-    tabs: view.kind === "episode" ? [] : mobileTabs.map(({ id, label }) => ({ id, title: t(label) })),
+    tabs: view.kind === "episode" || view.kind === "research" ? [] : mobileTabs.map(({ id, label }) => ({ id, title: t(label) })),
     selected: selectedRoot(view, history),
     player: mini ? {
       id: mini.id,
@@ -98,6 +103,7 @@ export function MobileDock() {
       isLoading: loading,
       canPlay,
       progress,
+      queueLabel: t("播放列表"),
     } : null,
   });
   useEffect(() => {

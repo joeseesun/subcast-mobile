@@ -53,6 +53,10 @@ Understand overseas podcasts and YouTube on your phone: bilingual subtitles, dee
 | 界面 | 侧栏 + 三栏 | 底部标签栏；单集页上方播放器，下方「字幕 / 精读 / 导读 / 问答 / 简介」 |
 | 更新 | 自动更新 + 界面热更新 | 走应用商店 / TestFlight，没有热更新 |
 
+### 仅音频播放
+
+在「设置 → 播放 → 默认仅音频」开启后，新打开的节目会优先使用音频。可在单集播放页切换回视频，不会改动全局设置。优先使用已缓存的音频或节目本身提供的音频；非商店版 Android 也可以尝试播放 YouTube 的独立音轨，取不到时可以切回视频。
+
 ## 安装到手机
 
 ### 准备
@@ -122,7 +126,7 @@ npm install
 ### 第一次打开
 
 1. **设置 → 语音识别 / AI 模型**，填一个 API Key。最省事的是 [DeepSeek](https://platform.deepseek.com)：识别和问答共用一个 Key。只看有官方字幕的视频、只用乔木精读的话，可以不填。
-2. 在「发现」里订阅乔木精读的播客，或者搜索、粘贴 YouTube / 播客链接。
+2. 在「发现」或「我的 → 订阅节目 → 添加」搜索 YouTube 频道和播客，也可粘贴频道、播放列表或单个视频链接。打开单个 YouTube 视频后，可在「本集操作」订阅发布频道。
 3. iOS「设置 → 朗读」可以选择 2× 或 3×。打开导读或精读后，点击「导出 PDF」，可以存入「文件」或交给其他 App 打开。
 4. MiMo Token Plan 的接口地址和专用 Key 可以在「AI 模型」或「朗读」的 MiMo Token Plan 中配置。按量付费的「小米 MiMo」仍使用单独的 Key。使用套餐额度时须遵守小米的适用场景限制。
 
@@ -141,6 +145,8 @@ src-tauri/gen/apple, android   Xcode / Gradle 工程
 ```
 
 - 改完跑这三项检查：`npx tsc --noEmit -p .`、`npm run i18n -- --strict`、`cd src-tauri && cargo test --lib`。
+- 播放模式回归测试（Node 22.18+）：`npx playwright-core install chromium` 后运行 `npm run test:playback`。
+- 设置滚动回归测试：安装 Chromium 后运行 `npm run test:settings-scroll`，覆盖手机竖屏、短屏和横屏的触摸滚动。
 - 新增界面文字写成 `t("中文")`，再到 `src/locales/{en,ja,zh-TW}.ts` 补翻译。
 - 新增 Tauri 命令要改四处：Rust 函数、`invoke_handler`、`src-tauri/build.rs` 的 COMMANDS、`capabilities/default.json`。
 - 常见的坑（WebView、iOS 全屏、Android 安全区等）写在 [AGENTS.md](AGENTS.md) 里，用 AI 编程工具改代码时它也会先读这个文件。

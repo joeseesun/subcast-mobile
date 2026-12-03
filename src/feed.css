@@ -86,12 +86,6 @@
 .chapter-row-title { flex: 1; min-width: 0; text-align: start; }
 .chapter-row[aria-pressed=true] .chapter-row-title { color: var(--accent-text); font-weight: 650; }
 
-/* The live caption above the controls: never clip a line. The desktop sizes the line box for two lines of
-   each language and centres the text in it; here the box was cut to 64px, which sliced short lines in half.
-   Keep room for two lines so the controls don't jump, and let a bilingual pair grow it. */
-.m-ep-top .audio-sub.mobile-caption { max-height: none; min-height: 0; overflow: visible; }
-.m-ep-top .mobile-caption .asub-line.now { height: auto; min-height: 3em; justify-content: center; }
-
 /* 朗读 (after the desktop's read-along): a soft pill to start, a settings gear beside it; while reading, the
    header sticks to the top of the article as a small player, and the sentence being read is tinted. */
 .read-along { display: flex; align-items: center; gap: 2px; min-width: 0; }
@@ -106,7 +100,7 @@
 .ra-play.busy { background: var(--accent-soft); color: var(--accent-text); }
 .ra-pos { min-width: 0; padding: 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .deep-head { gap: 6px; }
-.deep-head.ra-on { position: sticky; top: calc(var(--deep-pad, 16px) * -1); z-index: 5; margin-inline: -8px; padding: 6px 8px; border-radius: 16px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px); box-shadow: 0 6px 20px -12px color-mix(in srgb, var(--text) 40%, transparent); }
+.deep-head.ra-on { position: sticky; top: 6px; z-index: 5; margin-inline: -8px; padding: 6px 8px; border-radius: 16px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px); box-shadow: 0 6px 20px -12px color-mix(in srgb, var(--text) 40%, transparent); }
 .deep-head.ra-on .deep-badge-text { display: none; }
 .deep-head.ra-on .deep-badge { padding-inline: 7px; }
 .deep-head.ra-on > .icon-btn { display: none; }
@@ -134,7 +128,6 @@
 .note-zh { font-size: 15.5px; line-height: 1.55; color: var(--text); font-weight: 550; }
 .note-orig { margin-top: 3px !important; font-size: 13.5px; line-height: 1.5; color: var(--text-2); }
 .note-del { display: grid; place-items: center; width: 36px; height: 36px; margin-top: -6px; border: 0; background: transparent; color: var(--muted); border-radius: 50%; }
-.library-collections > button:last-child:nth-child(odd) { grid-column: 1 / -1; }
 
 /* 划线 shows as a highlighter stroke under the line, in the transcript and in the live caption */
 .line.noted .line-text p, .asub.noted .asub-line.now p {
@@ -168,15 +161,15 @@
 .m-episode .markdown { font-size: 15.5px; line-height: 1.8; color: var(--text); }
 .m-episode .markdown h3 { display: flex; align-items: center; gap: 8px; margin: 26px 0 10px; font-family: var(--display); font-size: 19px; font-weight: 700; letter-spacing: .01em; }
 .m-episode .markdown h3::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
-.m-episode .summary .markdown > h3:first-child { margin-top: 0; font-family: inherit; font-size: 12.5px; font-weight: 700; letter-spacing: .08em; color: var(--accent-text); }
-.m-episode .summary .markdown > h3:first-child::before { width: 5px; height: 5px; }
-.m-episode .summary .markdown > h3:first-child + p {
+.m-episode .summary:not(.ai-article) .markdown > h3:first-child { margin-top: 0; font-family: inherit; font-size: 12.5px; font-weight: 700; letter-spacing: .08em; color: var(--accent-text); }
+.m-episode .summary:not(.ai-article) .markdown > h3:first-child::before { width: 5px; height: 5px; }
+.m-episode .summary:not(.ai-article) .markdown > h3:first-child + p {
   position: relative; margin: 0 0 6px; padding: 18px 18px 18px 46px; border-radius: 20px;
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--panel)); color: var(--text);
   font-family: var(--display); font-size: 18px; line-height: 1.7; font-weight: 600;
   box-shadow: 0 1px 0 color-mix(in srgb, var(--text) 5%, transparent), 0 10px 30px -22px color-mix(in srgb, var(--accent) 60%, transparent);
 }
-.m-episode .summary .markdown > h3:first-child + p::before { content: "“"; position: absolute; left: 14px; top: 6px; font-family: var(--display); font-size: 44px; line-height: 1; color: var(--accent); opacity: .55; }
+.m-episode .summary:not(.ai-article) .markdown > h3:first-child + p::before { content: "“"; position: absolute; left: 14px; top: 6px; font-family: var(--display); font-size: 44px; line-height: 1; color: var(--accent); opacity: .55; }
 .m-episode .markdown strong { font-weight: 700; color: var(--text); }
 .m-episode .markdown blockquote { margin: 12px 0; padding: 12px 16px; border: 0; border-radius: 14px; background: var(--soft); color: var(--text-2); font-family: var(--display); }
 .m-episode .markdown ul.timeline li { padding-bottom: 14px; }
@@ -226,8 +219,8 @@
 /* ---- 精读 reading: the reader's typeface, size, spacing and paper ---- */
 .m-episode .deep-body, .m-episode .ai-article .markdown { font-family: var(--read-font); font-size: var(--read-size, 17px); line-height: var(--read-leading, 1.95); }
 .m-episode .deep-body p, .m-episode .ai-article .markdown p { margin: 0 0 calc((var(--read-leading, 1.95) - 1) * .75em + .35em); }
-.m-episode .deep-body h2, .m-episode .ai-article .markdown h3 { font-size: 1.15em; line-height: 1.45; }
-.m-episode .deep-body h3, .m-episode .deep-body h4, .m-episode .ai-article .markdown h4 { font-size: 1.04em; line-height: 1.5; }
+.m-episode .deep-body h2, .m-episode .ai-article .markdown h3 { font-size: 1.24em; font-weight: 700; line-height: 1.42; margin: 1.55em 0 .55em; color: var(--text); }
+.m-episode .deep-body h3, .m-episode .deep-body h4, .m-episode .ai-article .markdown h4 { font-size: 1.1em; font-weight: 650; line-height: 1.48; margin: 1.3em 0 .45em; color: var(--text); }
 .m-episode .ai-article .article-title { font-family: var(--read-font); }
 .m-episode .deep-read, .m-episode .ai-article { transition: background-color .25s ease, color .25s ease; }
 @media (prefers-color-scheme: light) {
@@ -239,6 +232,14 @@
   :root[data-read-paper="paper"] .m-episode .deep-read, :root[data-read-paper="paper"] .m-episode .ai-article { background: #1f1b16; }
   :root[data-read-paper="paper"] .m-episode :is(.deep-body, .ai-article .markdown) { color: #e6dccb; }
 }
+:root[data-theme="light"][data-read-paper="paper"] .m-episode .deep-read,
+:root[data-theme="light"][data-read-paper="paper"] .m-episode .ai-article { background: #f5eddc; }
+:root[data-theme="light"][data-read-paper="paper"] .m-episode :is(.deep-body, .ai-article .markdown) { color: #3b2f24; }
+:root[data-theme="light"][data-read-paper="paper"] .m-episode .deep-head.ra-on { background: color-mix(in srgb, #f5eddc 90%, transparent); }
+:root[data-theme="dark"][data-read-paper="paper"] .m-episode .deep-read,
+:root[data-theme="dark"][data-read-paper="paper"] .m-episode .ai-article { background: #1f1b16; }
+:root[data-theme="dark"][data-read-paper="paper"] .m-episode :is(.deep-body, .ai-article .markdown) { color: #e6dccb; }
+:root[data-theme="dark"][data-read-paper="paper"] .m-episode .deep-head.ra-on { background: color-mix(in srgb, #1f1b16 90%, transparent); }
 
 .aa-btn { flex: none; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); font: 650 17px/1 var(--display); letter-spacing: -.02em; }
 .deep-head.ra-on .aa-btn { display: none; }

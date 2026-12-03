@@ -40,6 +40,11 @@ pub fn open(path: &Path) -> Result<Connection> {
             kind TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(episode_id, kind)
+        );
+        CREATE TABLE IF NOT EXISTS sync_keys(
+            account TEXT PRIMARY KEY,
+            deleted_at INTEGER,
+            updated_at INTEGER NOT NULL
         );",
     )?;
     let has_deep: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='deep'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -51,6 +56,22 @@ pub fn open(path: &Path) -> Result<Connection> {
     let has_seen: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('shows') WHERE name='seen_at'", [], |r| r.get::<_, i64>(0))? > 0;
     if !has_seen {
         conn.execute_batch("ALTER TABLE shows ADD COLUMN seen_at INTEGER; UPDATE shows SET seen_at=CAST(strftime('%s','now') AS INTEGER)*1000;")?;
+    }
+    let has_watched_override: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='watched_override'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_watched_override {
+        conn.execute_batch(
+            "ALTER TABLE episodes ADD COLUMN watched_override TEXT;
+             UPDATE episodes SET watched_override = (SELECT s.watched_override FROM sync_episodes s WHERE s.episode_id = episodes.id)
+             WHERE EXISTS (SELECT 1 FROM sync_episodes s WHERE s.episode_id = episodes.id AND s.watched_override IS NOT NULL);",
+        )?;
+    }
+    let has_last_played: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='last_played_at'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_last_played {
+        conn.execute_batch(
+            "ALTER TABLE episodes ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0;
+             UPDATE episodes SET last_played_at = COALESCE((SELECT s.updated_at FROM sync_episodes s WHERE s.episode_id = episodes.id), 0)
+             WHERE progress > 0;",
+        )?;
     }
     // Repair pre-existing episodes immediately, including before the first network refresh.
     let show = short_hash(&crate::qiaomu::rss_feed_url("nexttoken"), 16);
@@ -100,6 +121,12 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Clears cached `video_id` links for a show before storing freshly verified matches.
+pub fn clear_show_videos(conn: &Connection, show_id: &str) -> Result<()> {
+    conn.execute("UPDATE episodes SET video_id = NULL WHERE show_id = ?1", [show_id])?;
     Ok(())
 }
 
@@ -231,11 +258,14 @@ fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
     })
 }
 
+const IS_WATCHED_SQL: &str = "(COALESCE(e.watched_override, '') = 'done' OR (e.watched_override IS NULL AND COALESCE(e.duration, 0) > 0 AND (e.progress >= e.duration * 0.95 OR (e.duration > 300.0 AND (e.duration - e.progress) <= 90.0))))";
+
 pub fn list_shows(conn: &Connection) -> Result<Vec<Show>> {
-    let mut st = conn.prepare(
+    let sql = format!(
         "SELECT s.id,s.kind,s.title,s.author,s.cover,s.feed_url,s.link,s.description,s.updated_at,
-         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress=0 AND e.published > COALESCE(s.seen_at, 0)) FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE",
-    )?;
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress=0 AND NOT {IS_WATCHED_SQL} AND e.published > COALESCE(s.seen_at, 0)) FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
+    );
+    let mut st = conn.prepare(&sql)?;
     let rows = st.query_map([], show_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -271,14 +301,14 @@ pub fn delete_show(conn: &Connection, id: &str) -> Result<()> {
 }
 
 const EPISODE_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,COALESCE(NULLIF(e.cover,''),s.cover),e.notes,e.transcript_url,e.transcript_type,e.progress,
-    EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id), s.title, e.deep";
+    EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id), s.title, e.deep, e.watched_override";
 
 fn episode_from(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
     Ok(Episode {
         id: r.get(0)?, show_id: r.get(1)?, guid: r.get(2)?, title: r.get(3)?, published: r.get(4)?, duration: r.get(5)?,
         audio_url: r.get(6)?, video_id: r.get(7)?, link: r.get(8)?, cover: r.get(9)?, notes: r.get(10)?,
         transcript_url: r.get(11)?, transcript_type: r.get(12)?, progress: r.get(13)?, has_transcript: r.get(14)?, show_title: r.get(15)?,
-        deep: r.get(16)?,
+        deep: r.get(16)?, watched_override: r.get(17)?,
     })
 }
 
@@ -300,8 +330,8 @@ pub fn list_episodes(conn: &Connection, show_id: Option<&str>, limit: i64) -> Re
 pub fn recent_episodes(conn: &Connection, limit: i64) -> Result<Vec<Episode>> {
     let sql = format!(
         "SELECT {EPISODE_COLS} FROM episodes e LEFT JOIN shows s ON s.id=e.show_id
-         WHERE e.progress > 0 OR EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id) OR s.kind='single'
-         ORDER BY e.rowid DESC LIMIT ?1"
+         WHERE e.progress > 0 OR COALESCE(e.last_played_at, 0) > 0 OR EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id) OR s.kind='single'
+         ORDER BY COALESCE(e.last_played_at, 0) DESC, e.rowid DESC LIMIT ?1"
     );
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(params![limit], |r| episode_from(r).map(|mut e| { e.notes = None; e }))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -320,6 +350,12 @@ pub fn get_episode(conn: &Connection, id: &str) -> Result<Option<Episode>> {
     Ok(conn.query_row(&sql, [id], episode_from).optional()?)
 }
 
+pub fn subscribed_youtube_episode(conn: &Connection, video_id: &str) -> Result<Option<Episode>> {
+    let sql = format!("SELECT {EPISODE_COLS} FROM episodes e JOIN shows s ON s.id=e.show_id
+        WHERE e.video_id=?1 AND s.kind='youtube' ORDER BY s.updated_at DESC, s.id LIMIT 1");
+    Ok(conn.query_row(&sql, [video_id], episode_from).optional()?)
+}
+
 pub fn set_audio_url(conn: &Connection, id: &str, url: &str) -> Result<()> {
     conn.execute("UPDATE episodes SET audio_url=?2 WHERE id=?1", params![id, url])?;
     Ok(())
@@ -327,7 +363,13 @@ pub fn set_audio_url(conn: &Connection, id: &str, url: &str) -> Result<()> {
 
 pub fn set_progress(conn: &Connection, id: &str, seconds: f64) -> Result<()> {
     let s = seconds.max(0.01);
-    let updated = conn.execute("UPDATE episodes SET progress=?2 WHERE id=?1", params![id, s])?;
+    let now = now_ms();
+    let updated = conn.execute(
+        "UPDATE episodes SET progress=?2, last_played_at=?3,
+           watched_override = CASE WHEN watched_override = 'unseen' AND ?2 > 5.0 THEN NULL ELSE watched_override END
+         WHERE id=?1",
+        params![id, s, now],
+    )?;
     if updated > 0 {
         conn.execute(
             "INSERT INTO sync_episodes(episode_id, progress, watched_override, updated_at) VALUES(?1, ?2, NULL, ?3)
@@ -335,10 +377,56 @@ pub fn set_progress(conn: &Connection, id: &str, seconds: f64) -> Result<()> {
                progress = excluded.progress,
                watched_override = CASE WHEN sync_episodes.watched_override = 'unseen' AND excluded.progress > 5.0 THEN NULL ELSE sync_episodes.watched_override END,
                updated_at = excluded.updated_at",
-            params![id, s, now_ms()],
+            params![id, s, now],
         )?;
     }
     Ok(())
+}
+
+/// Sets or clears an explicit watched override ("done" | "unseen" | None). Marking "unseen" also resets progress to 0.
+pub fn set_watched(conn: &Connection, id: &str, watched: Option<&str>) -> Result<()> {
+    let updated = match watched {
+        Some("done") => conn.execute("UPDATE episodes SET watched_override = 'done' WHERE id = ?1", [id])?,
+        Some("unseen") => conn.execute("UPDATE episodes SET watched_override = 'unseen', progress = 0 WHERE id = ?1", [id])?,
+        _ => conn.execute("UPDATE episodes SET watched_override = NULL WHERE id = ?1", [id])?,
+    };
+    if updated > 0 {
+        if let Some((progress, watched_cur)) = conn
+            .query_row("SELECT progress, watched_override FROM episodes WHERE id=?1", [id], |r| {
+                Ok((r.get::<_, f64>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+        {
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_episodes(episode_id, progress, watched_override, updated_at) VALUES(?1, ?2, ?3, ?4)",
+                params![id, progress, watched_cur, now_ms()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks every unwatched episode of a show as watched ("done"); returns how many changed.
+pub fn mark_show_watched(conn: &Connection, show_id: &str) -> Result<usize> {
+    let select_sql = format!("SELECT e.id, e.progress FROM episodes e WHERE e.show_id = ?1 AND NOT {IS_WATCHED_SQL}");
+    let affected: Vec<(String, f64)> = {
+        let mut st = conn.prepare(&select_sql)?;
+        let rows = st.query_map([show_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let sql = format!("UPDATE episodes SET watched_override = 'done' WHERE show_id = ?1 AND NOT {IS_WATCHED_SQL}");
+    let sql = sql.replace("e.", "");
+    let changed = conn.execute(&sql, [show_id])?;
+    if !affected.is_empty() {
+        let now = now_ms();
+        let mut st = conn.prepare(
+            "INSERT OR REPLACE INTO sync_episodes(episode_id, progress, watched_override, updated_at) VALUES(?1, ?2, 'done', ?3)",
+        )?;
+        for (id, progress) in affected {
+            st.execute(params![id, progress, now])?;
+        }
+    }
+    Ok(changed)
 }
 
 pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
@@ -382,6 +470,8 @@ pub fn is_synced_blob(episode_id: &str, kind: &str) -> bool {
             | "chat"
             | "chat-archive"
             | "highlights"
+            | "ai-quotes"
+            | "ai-chapters"
             | "notes-zh"
     )
 }
@@ -491,6 +581,40 @@ pub fn prune_sync_sub_tombstones(conn: &Connection, cutoff_ms: i64) -> Result<us
     )?)
 }
 
+#[derive(Clone, Debug)]
+pub struct SyncKeyLedger {
+    pub account: String,
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+pub fn list_sync_keys(conn: &Connection) -> Result<Vec<SyncKeyLedger>> {
+    let mut st = conn.prepare("SELECT account, deleted_at, updated_at FROM sync_keys")?;
+    let rows = st.query_map([], |r| {
+        Ok(SyncKeyLedger {
+            account: r.get(0)?,
+            deleted_at: r.get(1)?,
+            updated_at: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn upsert_sync_key(conn: &Connection, account: &str, deleted_at: Option<i64>, updated_at: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_keys(account, deleted_at, updated_at) VALUES(?1, ?2, ?3)",
+        params![account.trim(), deleted_at, updated_at],
+    )?;
+    Ok(())
+}
+
+pub fn prune_sync_key_tombstones(conn: &Connection, cutoff_ms: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM sync_keys WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+        params![cutoff_ms],
+    )?)
+}
+
 pub fn list_sync_episodes(conn: &Connection) -> Result<Vec<SyncEpLedger>> {
     let mut st = conn.prepare(
         "SELECT episode_id, progress, watched_override, updated_at FROM sync_episodes
@@ -519,7 +643,10 @@ pub fn apply_sync_episode_raw(
     updated_at: i64,
 ) -> Result<()> {
     let p = progress.max(0.0);
-    conn.execute("UPDATE episodes SET progress=?2 WHERE id=?1", params![episode_id, p])?;
+    conn.execute(
+        "UPDATE episodes SET progress=?2, watched_override=?3, last_played_at=MAX(COALESCE(last_played_at, 0), ?4) WHERE id=?1",
+        params![episode_id, p, watched_override, updated_at],
+    )?;
     conn.execute(
         "INSERT OR REPLACE INTO sync_episodes(episode_id, progress, watched_override, updated_at) VALUES(?1, ?2, ?3, ?4)",
         params![episode_id, p, watched_override, updated_at],
@@ -538,7 +665,7 @@ pub fn list_synced_blobs(conn: &Connection) -> Result<Vec<SyncBlobRow>> {
         "SELECT b.episode_id, b.kind, b.data, COALESCE(s.updated_at, 1)
          FROM blobs b
          LEFT JOIN sync_blobs s ON s.episode_id = b.episode_id AND s.kind = b.kind
-         WHERE b.kind IN ('summary','summary-from','summary-model','deep-read','article','chat','chat-archive','highlights','notes-zh','favorites','notes')
+         WHERE b.kind IN ('summary','summary-from','summary-model','deep-read','article','chat','chat-archive','highlights','ai-quotes','ai-chapters','notes-zh','favorites','notes')
            AND b.data != ''",
     )?;
     let rows = st.query_map([], |r| {
@@ -750,5 +877,35 @@ mod tests {
 
         let favs = get_blob(&conn, "_app", "favorites").unwrap().unwrap();
         assert!(favs.contains("ep_static") && !favs.contains("ep_up"), "{favs}");
+    }
+
+    #[test]
+    fn watched_override_and_recent_ordering() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let show = Show { id: "s1".into(), kind: "podcast".into(), title: "S1".into(), feed_url: "https://x/rss".into(), ..Default::default() };
+        upsert_show(&conn, &show).unwrap();
+        let now = now_ms();
+        conn.execute("UPDATE shows SET seen_at = ?1 WHERE id = 's1'", [now - 10_000]).unwrap();
+        let e1 = Episode { id: "e1".into(), show_id: "s1".into(), guid: "g1".into(), title: "One".into(), published: Some(now), duration: Some(1000.0), ..Default::default() };
+        let e2 = Episode { id: "e2".into(), show_id: "s1".into(), guid: "g2".into(), title: "Two".into(), published: Some(now + 1000), duration: Some(1000.0), ..Default::default() };
+        upsert_episodes(&mut conn, &[e1, e2]).unwrap();
+        assert_eq!(list_shows(&conn).unwrap()[0].unplayed, 2);
+
+        set_progress(&conn, "e2", 100.0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        set_progress(&conn, "e1", 50.0).unwrap();
+        let rec = recent_episodes(&conn, 10).unwrap();
+        assert_eq!(rec[0].id, "e1");
+        assert_eq!(rec[1].id, "e2");
+
+        set_watched(&conn, "e1", Some("done")).unwrap();
+        assert_eq!(get_episode(&conn, "e1").unwrap().unwrap().watched_override.as_deref(), Some("done"));
+        set_watched(&conn, "e1", Some("unseen")).unwrap();
+        let e1_unseen = get_episode(&conn, "e1").unwrap().unwrap();
+        assert_eq!(e1_unseen.watched_override.as_deref(), Some("unseen"));
+        assert_eq!(e1_unseen.progress, 0.0);
+
+        assert_eq!(mark_show_watched(&conn, "s1").unwrap(), 2);
+        assert_eq!(list_shows(&conn).unwrap()[0].unplayed, 0);
     }
 }

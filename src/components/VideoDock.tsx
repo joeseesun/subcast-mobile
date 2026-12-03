@@ -7,26 +7,27 @@ import { ExternalLink, X } from "lucide-react";
 import type { Episode } from "../lib/api";
 import { YouTubePlayer } from "./Players";
 import { useStore } from "../store";
-import { t } from "../lib/i18n";
+import { IS_MAC, t } from "../lib/i18n";
+import { STORE } from "../lib/edition";
 
 interface Slot { ep: Episode; el: HTMLElement; overlay?: React.ReactNode; onUnplayable?: () => void; onRecoveryChange?: (showing: boolean) => void }
 interface Dock { slot: Slot | null; /** The episode playing in the floating window after its page closed. */ floating: { ep: Episode; overlay?: React.ReactNode } | null }
 export const useVideoDock = create<Dock>(() => ({ slot: null, floating: null }));
 
 /** The episode page's place for its video. Leaving the page while it plays keeps it playing, floating. */
-export function VideoSlot({ ep, overlay, onUnplayable, onRecoveryChange }: Omit<Slot, "el">) {
+export function VideoSlot({ ep, overlay, onUnplayable, onRecoveryChange, onClick }: Omit<Slot, "el"> & { onClick?: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = ref.current!;
     useVideoDock.setState({ slot: { ep, el, overlay, onUnplayable, onRecoveryChange }, floating: null });
     return () => {
       const s = useStore.getState();
-      const keep = s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || s.player?.systemVideo);
+      const keep = !(STORE && IS_MAC) && s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || s.player?.systemVideo);
       useVideoDock.setState((d) => (d.slot?.el === el ? { slot: null, floating: keep ? { ep, overlay } : null } : d));
     };
   }, [ep.id]);
   useEffect(() => { useVideoDock.setState((d) => (d.slot?.el === ref.current ? { slot: { ...d.slot!, overlay, onUnplayable, onRecoveryChange } } : d)); }, [overlay, onUnplayable, onRecoveryChange]);
-  return <div className="video-slot" ref={ref} />;
+  return <div className="video-slot" ref={ref} onClick={onClick} />;
 }
 
 export function VideoDock() {

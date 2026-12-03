@@ -7,17 +7,21 @@ import { SkeletonLines } from "./Skeleton";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { flushSync } from "react-dom";
-import { BookA, Check, ChevronDown, Languages, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { ALargeSmall, ArrowLeftRight, BookA, Check, ChevronRight, Languages, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { openSubtitleTune } from "./SubtitleTuneSheet";
+import { AsrKeyGuide, StoreYoutubeNoTranscriptCard } from "./AiEmptyGuide";
 import { Modal } from "./Chrome";
 import { BrandGlyph } from "./BrandGlyph";
-import { MobileSheet } from "./MobileSheet";
+import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { selectionFeedback } from "../lib/feedback";
 import type { EpisodeContext } from "../lib/ai";
 import { CassetteArt, FlatLineArt, TrayArt, WaveToTextArt } from "./Illustrations";
 import { bytes } from "../lib/offline";
 import { api, errorText, rawErrorText, type Episode, type ModelInfo, type Segment } from "../lib/api";
 import { clock } from "../lib/format";
+import { focusIfKeyboard } from "../lib/focus";
 import { generateTranscript, loadTranscript, llmReady, loadTranslation, needsTranslation, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs } from "../lib/jobs";
+import { untranslatedIndices } from "../lib/translationCheck";
 import { providerFor, useStore } from "../store";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type Settings } from "../lib/settings";
 import { lang, t, tk, tr, useLang } from "../lib/i18n";
@@ -51,12 +55,15 @@ function highlight(text: string, query: string) {
   return i < 0 ? text : <>{text.slice(0, i)}<mark>{text.slice(i, i + query.length)}</mark>{text.slice(i + query.length)}</>;
 }
 
-const Row = memo(function Row({ index, seg, zh, active, playing, mode, pending, onSeek, onMore, query, current, noted }: {
-  index: number; seg: Segment; zh?: string | null; active: boolean; playing: boolean; mode: string; pending: boolean;
+const Row = memo(function Row({ index, seg, zh, bad, active, playing, mode, origFirst, pending, onSeek, onMore, query, current, noted }: {
+  index: number; seg: Segment; zh?: string | null; bad?: boolean; active: boolean; playing: boolean; mode: string; origFirst?: boolean; pending: boolean;
   onSeek: (t: number) => void; onMore: (i: number) => void; query: string; current: boolean; noted?: boolean;
 }) {
   const showZh = mode !== "original";
-  const showOrig = mode !== "translation" || (!zh && !pending);
+  const validZh = zh && !bad ? zh : null;
+  const showOrig = mode !== "translation" || (!validZh && !pending);
+  const zhEl = showZh ? (validZh ? <p className="zh">{highlight(validZh, query)}</p> : pending ? <span className="skeleton" /> : null) : null;
+  const origEl = showOrig ? <p className="orig">{highlight(seg.text, query)}</p> : null;
   return (
     <div className={`line ${active ? "active" : ""} ${current ? "hit" : ""} ${noted ? "noted" : ""}`} data-i={index} data-active={active || undefined} data-hit={current || undefined} aria-current={active ? "time" : undefined} role="button" tabIndex={0} onClick={() => onSeek(seg.start)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSeek(seg.start); } }}>
       <span className="line-time">
@@ -64,15 +71,12 @@ const Row = memo(function Row({ index, seg, zh, active, playing, mode, pending, 
         {active && <span className={`eq-bars ${playing ? "on" : ""}`} aria-hidden><i /><i /><i /></span>}
       </span>
       <div className="line-text">
-        {showZh && (zh ? <p className="zh">{highlight(zh, query)}</p> : pending ? <span className="skeleton" /> : null)}
-        {showOrig && <p className="orig">{highlight(seg.text, query)}</p>}
+        {origFirst ? <>{origEl}{zhEl}</> : <>{zhEl}{origEl}</>}
       </div>
-      {active && (
-        <button type="button" className="line-more-btn" aria-label={t("更多")} aria-haspopup="dialog"
-          onClick={(e) => { e.stopPropagation(); onMore(index); }}>
-          <BrandGlyph name="more" size={18} />
-        </button>
-      )}
+      <button type="button" className="line-more-btn" aria-label={t("更多")} aria-haspopup="dialog"
+        onClick={(e) => { e.stopPropagation(); onMore(index); }}>
+        <BrandGlyph name="more" size={18} />
+      </button>
     </div>
   );
 });
@@ -96,7 +100,27 @@ export function useModelDownload(onDone: () => void) {
   return { downloading, start, cancel: (id: string) => api.cancelJob(`model:${id}`) };
 }
 
-/** The one line under the tabs that says how this episode's subtitles stand, with the one action that applies. */
+/** Dedicated full-width translation progress/action banner below the transcript mode bar. */
+function TranslateBanner({ text, spin, progress, action }: { text: string; spin?: boolean; progress?: number; action?: React.ReactNode }) {
+  return (
+    <div className="translate-banner">
+      <div className="translate-banner-row">
+        <span className="translate-banner-text">
+          {spin && <Loader2 size={13} className="spin" aria-hidden />}
+          <span>{text}</span>
+        </span>
+        {action}
+      </div>
+      {progress != null && (
+        <div className="translate-banner-bar" aria-hidden>
+          <div style={{ width: `${Math.max(2, Math.min(100, progress * 100))}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** One line for the transcript top bar (mode switcher or source label + search & overflow menu). */
 function StatusLine({ left, text, spin, progress, action, right, title }: { left?: React.ReactNode; text: React.ReactNode; spin?: boolean; progress?: number; action?: React.ReactNode; right?: React.ReactNode; title?: string }) {
   return (
     <div className="status-line" title={title}>
@@ -150,6 +174,8 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   }, [ep, searching]);
   const wantsZh = transcript ? needsTranslation(transcript) : false;
   const mode = wantsZh ? settings.subtitleMode : "original";
+  const badIds = useMemo(() => (wantsZh ? untranslatedIndices(segments, translation?.items) : []), [wantsZh, segments, translation?.items]);
+  const badSet = useMemo(() => new Set(badIds), [badIds]);
 
   useEffect(() => { if (transcript) void loadTranslation(ep.id, transcript.segments.length); }, [transcript, ep.id]);
   useEffect(() => { void llmReady("translate").then(setCanUpgrade); }, [settings]);
@@ -208,13 +234,22 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   if (!transcript) return <NoTranscript ep={ep} official={official} officialError={officialError} />;
 
   const total = segments.length;
-  const done = Math.min(total, translation?.items.slice(0, total).filter((x) => x != null).length ?? 0);
+  const done = Math.max(0, total - badIds.length);
   const running = !!translation?.running;
   const providerName = providerFor(settings, "translate")?.name;
   const engineName = translation?.engine === "shared" ? t("共享译文") : translation?.engine === "youtube" ? t("节目方中文字幕") : translation?.engine === "google" ? t("谷歌翻译") : t("{name}翻译", { name: providerName ? t(providerName) : t("模型") });
   const error = startError ?? translation?.error;
+  const retryableStatus = error?.match(/翻译服务返回 (429|5\d{2})\b/)?.[1];
   const pending = wantsZh && running;
-  const start = (force?: "llm" | "google") => { setStartError(null); translateEpisode(ep, transcript, force).catch((e) => setStartError(rawErrorText(e))); };
+  const start = (force?: "llm" | "google", reset = false) => {
+    setStartError(null);
+    translateEpisode(ep, transcript, force, reset ? { reset: true } : undefined).catch((e) => setStartError(rawErrorText(e)));
+  };
+  const retryMissing = () => {
+    if (!badIds.length) return;
+    setStartError(null);
+    translateEpisode(ep, transcript, undefined, { ids: badIds }).catch((e) => setStartError(rawErrorText(e)));
+  };
 
   const modeControl = wantsZh && (
     <div className="seg-control" role="radiogroup" aria-label={t("字幕显示（快捷键 C）")}>
@@ -226,24 +261,88 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
     </div>
   );
   const searchBtn = <>
+    <button className="icon-btn" aria-label={t("字幕样式")} onClick={() => { selectionFeedback(); openSubtitleTune(!!ep.videoId); }}>
+      <ALargeSmall size={18} />
+    </button>
     {transcript.source.startsWith("youtube") && <TrackPicker ep={ep} language={transcript.language} auto={transcript.source === "youtube-auto"} />}
     <button className="icon-btn" title={t("搜索文稿（⌘F）")} onClick={startSearch}><Search size={15} /></button>
-    {wantsZh && canUpgrade && <PanelMenu ep={ep} onRetranslate={() => start("llm")} />}
+    {wantsZh && canUpgrade && <PanelMenu ep={ep} onRetranslate={() => start("llm", true)} />}
   </>;
   const source = sourceLabel(transcript.source);
 
-  let status: React.ReactNode;
-  if (!wantsZh) status = <StatusLine left={<span className="source-tag">{source}</span>} text="" right={searchBtn} />;
-  else if (running) status = <StatusLine left={modeControl} text={t("{engine} · 正在翻译 {done}/{total}", { engine: engineName, done, total })} spin progress={done / total} action={<button className="btn ghost sm" onClick={() => stopTranslation(ep.id)}>{t("停止")}</button>} right={searchBtn} />;
-  else if (error && /设置|API Key|模型/.test(error)) status = <StatusLine left={modeControl} text={tr(error)} action={<button className="btn primary sm" onClick={() => openSettings("model")}>{t("去设置")}</button>} right={searchBtn} />;
-  else if (done < total && (error || translation?.failed)) status = <StatusLine left={modeControl} text={`${t("已翻译 {done}/{total}", { done, total })}${error ? ` · ${tr(error).slice(0, 40)}` : ""}`} action={<button className="btn primary sm" onClick={() => start()}>{t("重试")}</button>} right={searchBtn} />;
-  else if (done < total) status = <StatusLine left={modeControl} text={done ? t("已翻译 {done}/{total}", { done, total }) : ""} title={source} action={<button className="btn primary sm" onClick={() => start()}>{done ? t("继续翻译") : t("翻译双语")}</button>} right={searchBtn} />;
-  else status = <StatusLine left={modeControl} text="" title={`${source} · ${engineName}`} action={translation?.engine === "google" && canUpgrade ? <button className="btn ghost sm" onClick={() => start("llm")}>{t("用模型重译")}</button> : undefined} right={searchBtn} />;
+  const status = (
+    <StatusLine
+      left={wantsZh ? modeControl : <span className="source-tag">{source}</span>}
+      text=""
+      title={wantsZh ? `${source} · ${engineName}` : source}
+      right={searchBtn}
+    />
+  );
+
+  let banner: React.ReactNode = null;
+  if (wantsZh) {
+    if (running) {
+      banner = (
+        <TranslateBanner
+          text={t("{engine} · 正在翻译 {done}/{total}", { engine: engineName, done, total })}
+          spin
+          progress={total ? done / total : 0}
+          action={<button className="btn ghost sm" onClick={() => stopTranslation(ep.id)}>{t("停止")}</button>}
+        />
+      );
+    } else if (retryableStatus) {
+      const message = retryableStatus === "429"
+        ? t("翻译服务请求过多，请稍后重试（HTTP 429）")
+        : t("翻译服务暂时出错（HTTP {status}）", { status: retryableStatus });
+      banner = (
+        <TranslateBanner
+          text={message}
+          action={<button className="btn primary sm" onClick={done > 0 ? retryMissing : () => start()}>{t("重试")}</button>}
+        />
+      );
+    } else if (error && /设置|API Key|模型/.test(error)) {
+      banner = (
+        <TranslateBanner
+          text={tr(error)}
+          action={<button className="btn primary sm" onClick={() => openSettings("model")}>{t("去设置")}</button>}
+        />
+      );
+    } else if (badIds.length > 0 && done > 0 && (error || translation?.failed)) {
+      banner = (
+        <TranslateBanner
+          text={`${t("{n} 句未译成功", { n: badIds.length })}${error ? ` · ${plainError(tr(error))}` : ""}`}
+          action={<button className="btn primary sm" onClick={retryMissing}>{t("重译未成功")}</button>}
+        />
+      );
+    } else if (badIds.length > 0 && (error || translation?.failed)) {
+      banner = (
+        <TranslateBanner
+          text={`${t("已翻译 {done}/{total}", { done, total })}${error ? ` · ${plainError(tr(error))}` : ""}`}
+          action={<button className="btn primary sm" onClick={() => start()}>{t("重试")}</button>}
+        />
+      );
+    } else if (badIds.length > 0) {
+      banner = (
+        <TranslateBanner
+          text={done ? t("已翻译 {done}/{total}", { done, total }) : t("将字幕翻译为中文，方便双语对照阅读")}
+          action={<button className="btn primary sm" onClick={() => start()}>{done ? t("继续翻译") : t("翻译双语")}</button>}
+        />
+      );
+    } else if (translation?.engine === "google" && canUpgrade) {
+      banner = (
+        <TranslateBanner
+          text={t("当前为谷歌翻译，可用 AI 模型提升译文质量")}
+          action={<button className="btn ghost sm" onClick={() => start("llm", true)}>{t("用模型重译")}</button>}
+        />
+      );
+    }
+  }
 
   const rows = matches ?? segments.map((_, i) => i);
   return (
     <div className="transcript">
       {status}
+      {banner}
       {searching && (
         <div className="search-row">
           <Search size={14} />
@@ -269,7 +368,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
             </div>
           )}
           {rows.map((i, k) => (
-            <Row key={i} index={i} seg={segments[i]} zh={translation?.items[i]} active={i === active} playing={i === active && isPlaying} mode={mode} pending={pending} onSeek={seek} onMore={onMore} query={query} current={!!matches && k === hit} noted={isNoted(notedLines, segments[i].start)} />
+            <Row key={i} index={i} seg={segments[i]} zh={translation?.items[i]} bad={badSet.has(i)} active={i === active} playing={i === active && isPlaying} mode={mode} origFirst={settings.subtitleOrder === "orig-first"} pending={pending} onSeek={seek} onMore={onMore} query={query} current={!!matches && k === hit} noted={isNoted(notedLines, segments[i].start)} />
           ))}
           {!matches && total > 0 && (
             <div className={`lines-end ${active === total - 1 ? "reached" : ""}`}>
@@ -282,7 +381,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
           <button className="transcript-follow" onClick={() => {
             selectionFeedback();
             setFollowing(true);
-            list.current?.querySelector<HTMLElement>("[data-active]")?.focus({ preventScroll: true });
+            list.current?.querySelector<HTMLElement>("[data-active]") && focusIfKeyboard(list.current?.querySelector<HTMLElement>("[data-active]"));
           }}>
             <BrandGlyph name="sound" size={17} />{t("回到播放位置")}
           </button>
@@ -419,12 +518,152 @@ const pickerCloud = (s: Settings) => ASR_SERVICES.filter((a) => CLOUD_ASR_MAIN.i
 /** Episodes transcription was started for automatically this session (never twice). */
 const autoStarted = new Set<string>();
 
+function AsrEngineSheet({ settings, onSelect, onClose }: { settings: Settings; onSelect: (value: string) => void; onClose: () => void }) {
+  const choices = pickerCloud(settings);
+  return (
+    <MobileSheet title={t("选择识别方式")} onClose={onClose}>
+      {choices.map((a) => {
+        const selected = settings.asrEngine === a.id;
+        return (
+          <button key={a.id} aria-pressed={selected} onClick={() => { onClose(); selectionFeedback(); onSelect(`cloud:${a.id}`); }}>
+            <span>{t(a.name)}</span>
+            {selected && <Check className="row-check" />}
+          </button>
+        );
+      })}
+      <button onClick={() => { onClose(); selectionFeedback(); onSelect("more"); }}>
+        <span>{t("更多识别设置…")}</span>
+        <ChevronRight size={16} />
+      </button>
+    </MobileSheet>
+  );
+}
+
+function AsrProgressView({
+  ep,
+  asr,
+  engineName,
+  isCurrent,
+  onSeek,
+  onOpenSwitch,
+  onCancel,
+}: {
+  ep: Episode;
+  asr: { stage: "download" | "transcribe" | "done" | "error"; progress: number; message?: string; live: Segment[] };
+  engineName?: string;
+  isCurrent: boolean;
+  onSeek: (start: number) => void;
+  onOpenSwitch: (trigger: HTMLButtonElement) => void;
+  onCancel: () => void;
+}) {
+  const isDecode = asr.stage === "transcribe" && /正在解码音频|解码/.test(asr.message ?? "");
+  const pct = Math.max(0, Math.min(100, Math.round(asr.progress * 100)));
+  const isIndeterminate = asr.progress <= 0.01 && (asr.stage === "download" || isDecode);
+
+  if (asr.live.length > 0) {
+    const label = ep.duration
+      ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) })
+      : t("正在识别");
+    return (
+      <div className="transcript">
+        <div className="asr-live-bar">
+          <div className="asr-live-row">
+            <span className="asr-live-status">
+              <Loader2 size={14} className="spin" aria-hidden />
+              <span>{`${label} · ${pct}%`}</span>
+            </span>
+            <button type="button" className="btn ghost sm" onClick={(e) => onOpenSwitch(e.currentTarget)}>{t("切换")}</button>
+            <button type="button" className="btn ghost sm" onClick={onCancel}>{t("取消")}</button>
+          </div>
+          <div className="asr-live-track" aria-hidden><div style={{ width: `${Math.max(2, pct)}%` }} /></div>
+        </div>
+        <div className="lines">
+          {asr.live.map((s, i) => (
+            <div className="line live" key={i} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
+              <span className="line-time">{clock(s.start)}</span>
+              <div className="line-text"><p className="orig">{s.text}{i === asr.live.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const step1 = asr.stage === "download" ? "active" : "done";
+  const step2 = asr.stage === "download" ? "pending" : isDecode ? "active" : "done";
+  const step3 = asr.stage === "transcribe" && !isDecode ? "active" : "pending";
+  const title = asr.stage === "download" ? t("正在获取音频") : isDecode ? t("正在处理音频") : t("云端正在听写");
+  const hint = asr.stage === "download" ? t("先把音频取回来，马上开始听写") : t("识别完成后将自动呈现完整字幕");
+  const subtitle = [engineName, hint].filter(Boolean).join(" · ");
+  const dur = ep.duration ?? 0;
+  const leftMetric = asr.stage === "transcribe" && !isDecode && dur > 0
+    ? `${clock(asr.progress * dur)} / ${clock(dur)}`
+    : asr.stage === "download" ? t("音频传输中") : t("音频格式转换中");
+
+  const steps: { label: string; state: "done" | "active" | "pending" }[] = [
+    { label: t("获取音频"), state: step1 },
+    { label: t("解码准备"), state: step2 },
+    { label: t("云端识别"), state: step3 },
+  ];
+
+  return (
+    <div className="transcript">
+      <div className="asr-stage-wrap">
+        <div className="asr-stage-card">
+          <div className="asr-art-halo" aria-hidden>
+            <CassetteArt mode={asr.stage === "download" ? "fetch" : "listen"} />
+          </div>
+          <h3 className="asr-stage-title">{title}</h3>
+          <p className="asr-stage-sub">{subtitle}</p>
+
+          <div className="asr-steps" aria-label={title}>
+            {steps.map((step, i) => (
+              <div className="asr-step-group" key={step.label}>
+                <div className={`asr-step is-${step.state}`}>
+                  <span className="asr-step-dot" aria-hidden>
+                    {step.state === "done" && <Check size={10} strokeWidth={2.7} />}
+                  </span>
+                  <span className="asr-step-label">{step.label}</span>
+                </div>
+                {i < steps.length - 1 && <span className={`asr-step-line ${step.state === "done" ? "done" : ""}`} aria-hidden />}
+              </div>
+            ))}
+          </div>
+
+          <div className="asr-progress-block">
+            <div className="asr-progress-head">
+              <span>{leftMetric}</span>
+              <span className="num">{isIndeterminate ? t("准备中") : `${pct}%`}</span>
+            </div>
+            <div className="asr-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+              <div className={`asr-fill ${isIndeterminate ? "indeterminate" : ""}`} style={{ width: `${Math.max(isIndeterminate ? 32 : 3, pct)}%` }} />
+            </div>
+          </div>
+
+          <p className="asr-bg-note">{t("可继续收听或离开此页，转写将在后台完成")}</p>
+
+          <div className="asr-actions">
+            <button type="button" className="asr-btn-switch" onClick={(e) => onOpenSwitch(e.currentTarget)}>
+              <ArrowLeftRight size={15} />
+              <span>{t("切换引擎")}</span>
+            </button>
+            <button type="button" className="asr-btn-cancel" onClick={onCancel}>
+              <X size={15} />
+              <span>{t("取消转写")}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function NoTranscript({ ep, official, officialError }: { ep: Episode; official?: string; officialError?: string }) {
   const asr = useJobs((s) => s.asr[ep.id]);
   const { settings, saveSettings, player, current } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, player: s.player, current: s.current })));
   const { models, refresh } = useModels();
   const { downloading, start, cancel } = useModelDownload(refresh);
-  const [options, setOptions] = useState(false);
+  const [pickerMode, setPickerMode] = useState<"pick" | "switch" | "error" | null>(null);
   const model = models.find((m) => m.id === settings.asrModel) ?? models[0];
   const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
   const [cloudKey, setCloudKey] = useState<boolean | null>(null);
@@ -447,6 +686,10 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
     void generateTranscript(ep, model.id, settings.asrLanguage);
   };
   const retry = () => useJobs.setState((s) => { const a = { ...s.asr }; delete a[ep.id]; return { asr: a }; });
+  const rerun = () => {
+    retry();
+    void generate();
+  };
   // Once a way of transcribing is ready (local model downloaded, or a cloud service the listener chose with its
   // key), pressing play on an episode that has no subtitles anywhere (cache, publisher, shared library: all
   // checked by now) starts transcribing by itself. The first time still takes a click (it downloads ~1 GB).
@@ -474,12 +717,37 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
     if (kind !== "cloud" && !m.installed && !(await start(m.id, settings.mirrorFirst))) return;
     void generateTranscript(ep, m.id, settings.asrLanguage);
   };
+  const restartWith = async (value: string) => {
+    if (value === "more") { useStore.getState().openSettings("asr"); return; }
+    const [kind, id] = value.split(":");
+    await saveSettings(kind === "cloud" ? { asrEngine: id } : { asrEngine: "local", asrModel: id });
+    retry();
+    const m = kind === "cloud" ? models.find((x) => x.id === settings.asrModel) ?? models[0] : models.find((x) => x.id === id);
+    if (!m) return;
+    void generateTranscript(ep, m.id, settings.asrLanguage);
+  };
+  const handleEngineChoice = (value: string, mode: "pick" | "switch" | "error") => {
+    if (mode === "switch") void switchEngine(value);
+    else if (mode === "error") void restartWith(value);
+    else pickEngine(value);
+  };
+  const openEnginePicker = async (trigger: HTMLButtonElement, mode: "pick" | "switch" | "error") => {
+    const choices = pickerCloud(settings).map((a) => ({
+      id: `cloud:${a.id}`,
+      title: t(a.name),
+      selected: settings.asrEngine === a.id,
+    }));
+    const moreRows = [{ id: "more", title: t("更多识别设置…"), selected: false, symbol: "slider.horizontal.3" }];
+    const choice = await presentNativeChoices(t("选择识别方式"), choices, trigger, moreRows);
+    if (choice === null) { setPickerMode(mode); return; }
+    if (choice) handleEngineChoice(choice, mode);
+  };
 
   if (official === "searching" || official === undefined) {
     return <div className="transcript"><StatusLine text={t("正在查找字幕…")} spin /><SkeletonLines /></div>;
   }
   if (noTranscribe && !asr) {
-    return <GenCard icon={<TrayArt />} title={t("这个视频还没有字幕")} note={t("视频作者没有提供字幕，社区里也还没有人分享。可以先看视频，或在 YouTube 里打开。")} />;
+    return <div className="transcript"><div className="ai-guide-wrap"><StoreYoutubeNoTranscriptCard ep={ep} /></div></div>;
   }
   if (downloading) {
     const pct = downloading.total ? downloading.received / downloading.total : 0;
@@ -493,66 +761,58 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   }
   if (asr && asr.stage !== "done") {
     if (asr.stage === "error") {
+      const msg = asr.message ? tr(asr.message) : "";
+      const isKeyErr = /API Key|密钥|401|未配置|权限/i.test(msg);
       return (
-        <GenCard icon={<CassetteArt mode="tangled" />} title={t("字幕没有生成成功")} note={t("可以换一个识别模型，或检查网络后再试。")}>
-          {asr.message && <p className="gen-warn" title={tr(asr.message)}><span>{plainError(tr(asr.message))}</span></p>}
-          <button className="btn primary gen-go" onClick={retry}>{t("重试")}</button>
-        </GenCard>
+        <>
+          <GenCard icon={<CassetteArt mode="tangled" />} title={t("字幕没有生成成功")} note={t("可以换一个识别模型，或检查网络后再试。")}>
+            {msg && <div className="asr-error-box" title={msg}>{plainError(msg)}</div>}
+            <div className="asr-error-actions">
+              {isKeyErr ? (
+                <button className="btn primary asr-cta" onClick={() => useStore.getState().openSettings("asr")}>{t("检查识别设置")}</button>
+              ) : (
+                <button className="btn primary asr-cta" onClick={rerun}>{t("重新识别")}</button>
+              )}
+              <button type="button" className="asr-btn-switch" onClick={(e) => void openEnginePicker(e.currentTarget, "error")}>
+                <ArrowLeftRight size={15} />
+                <span>{t("切换引擎")}</span>
+              </button>
+            </div>
+          </GenCard>
+          {pickerMode && <AsrEngineSheet settings={settings} onSelect={(v) => handleEngineChoice(v, pickerMode)} onClose={() => setPickerMode(null)} />}
+        </>
       );
     }
-    const label = asr.message ? tr(asr.message) : asr.stage === "download" ? t("正在获取音频") : ep.duration ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) }) : t("正在识别");
     return (
-      <div className="transcript">
-        <StatusLine text={`${label} · ${Math.round(asr.progress * 100)}%`} spin progress={asr.progress} action={
-          <span className="row-actions tight">
-            <select className="engine-switch-mini" aria-label={t("换一种识别方式")} title={t("换一种识别方式（从头开始）")} value="" onChange={(e) => e.target.value && void switchEngine(e.target.value)}>
-              <option value="">{t("换一种方式…")}</option>
-              <optgroup label={t("云端服务 · 更快，需要 Key")}>
-                {pickerCloud(settings).filter((a) => settings.asrEngine !== a.id).map((a) => <option key={a.id} value={`cloud:${a.id}`}>{t(a.name)}</option>)}
-              </optgroup>
-              <option value="more">{t("更多")}…</option>
-            </select>
-            <button className="btn ghost sm" onClick={() => void stopRunning()}>{t("取消")}</button>
-          </span>
-        } />
-        <div className="lines">
-          {asr.live.map((s, i) => (
-            <div className="line live" key={i} role="button" tabIndex={0} onClick={() => current?.id === ep.id && player?.seek(s.start)}>
-              <span className="line-time">{clock(s.start)}</span>
-              <div className="line-text"><p className="orig">{s.text}{i === asr.live.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
-            </div>
-          ))}
-          {!asr.live.length && (
-            <div className="asr-wait">
-              <CassetteArt mode={asr.stage === "download" ? "fetch" : "listen"} />
-              <p className="muted">{asr.stage === "download" ? t("先把音频取回来，马上开始听写") : t("识别完成后会一次性显示全部文字")}</p>
-            </div>
-          )}
-        </div>
-      </div>
+      <>
+        <AsrProgressView ep={ep} asr={asr} engineName={cloud ? t(cloud.name) : undefined} isCurrent={current?.id === ep.id}
+          onSeek={(sec) => current?.id === ep.id && player?.seek(sec)}
+          onOpenSwitch={(btn) => void openEnginePicker(btn, "switch")}
+          onCancel={() => void stopRunning()} />
+        {pickerMode && <AsrEngineSheet settings={settings} onSelect={(v) => handleEngineChoice(v, pickerMode)} onClose={() => setPickerMode(null)} />}
+      </>
     );
   }
   return (
-    <GenCard icon={<WaveToTextArt />} title={official === "error" ? t("字幕暂未载入") : t("这集还没有字幕")}
-      note={cloud ? t("生成字幕会将音频发送到{name}。", { name: t(cloud.name) }) : undefined}>
-      {official === "error" && <button className="btn" title={officialError ? plainError(tr(officialError)) : undefined} onClick={() => void loadTranscript(ep)}>{t("重新获取字幕")}</button>}
-      <button className="btn primary gen-go" onClick={generate} disabled={!model}>{missingKey ? t("先填写 API Key") : t("生成字幕")}</button>
-
-      <button className="link-btn gen-more" aria-expanded={options} onClick={() => setOptions(!options)}>{t("识别设置")}<ChevronDown size={12} className={options ? "flip" : ""} /></button>
-
-      {options && (
-        <div className="gen-options">
-          <label><span>{t("识别方式")}</span>
-            <select value={`cloud:${cloud?.id}`} onChange={(e) => pickEngine(e.target.value)}>
-              <optgroup label={t("云端服务 · 更快，需要 Key")}>
-                {pickerCloud(settings).map((a) => <option key={a.id} value={`cloud:${a.id}`}>{t(a.name)}</option>)}
-              </optgroup>
-              <option value="more">{t("更多")}…</option>
-            </select>
-          </label>
-        </div>
-      )}
-    </GenCard>
+    <>
+      <GenCard icon={<WaveToTextArt />} title={official === "error" ? t("字幕暂未载入") : t("这集还没有字幕")}
+        note={t("转写后即可查看双语字幕、生成精读与 AI 问答")}>
+        {missingKey && <AsrKeyGuide cloudName={cloud ? t(cloud.name) : undefined} isDeepSeek={cloud?.protocol === "deepseek"} />}
+        <button type="button" className="asr-engine-chip" onClick={(e) => void openEnginePicker(e.currentTarget, "pick")}>
+          <span className="asr-engine-chip-label">{t("识别引擎")}</span>
+          <span className="asr-engine-chip-val">
+            <span>{cloud ? t(cloud.name) : t("默认引擎")}</span>
+            {missingKey && <span className="asr-engine-warn">{t("未配置密钥")}</span>}
+            <ChevronRight size={15} aria-hidden />
+          </span>
+        </button>
+        <button className="btn primary asr-cta" onClick={generate} disabled={!model}>{missingKey ? t("配置识别 API Key") : t("开始生成字幕")}</button>
+        <button className="link-btn gen-more" title={officialError ? plainError(tr(officialError)) : undefined} onClick={() => void loadTranscript(ep)}>
+          {official === "error" ? t("重新获取官方字幕") : t("重新检查官方 / 社区字幕")}
+        </button>
+      </GenCard>
+      {pickerMode && <AsrEngineSheet settings={settings} onSelect={(v) => handleEngineChoice(v, pickerMode)} onClose={() => setPickerMode(null)} />}
+    </>
   );
 }
 
@@ -562,15 +822,11 @@ const plainError = (m: string) => m.replace(/[：:]?\s*https?:\/\/\S+/g, "").tri
 /** The centred card shown in the subtitle panel while an episode has no subtitles yet. */
 function GenCard({ icon, title, note, children }: { icon: React.ReactNode; title: string; note?: string; children?: React.ReactNode }) {
   return (
-    <div className="transcript">
-      <div className="gen-wrap">
-        <div className="gen-card">
-          <span className="gen-art" aria-hidden>{icon}</span>
-          <h3 className="gen-title">{title}</h3>
-          {note && <p className="gen-note">{note}</p>}
-          {children}
-        </div>
-      </div>
-    </div>
+    <div className="transcript"><div className="gen-wrap"><div className="gen-card">
+      <span className="gen-art" aria-hidden>{icon}</span>
+      <h3 className="gen-title">{title}</h3>
+      {note && <p className="gen-note">{note}</p>}
+      {children}
+    </div></div></div>
   );
 }

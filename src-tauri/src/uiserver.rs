@@ -115,7 +115,7 @@ fn ensure() -> bool {
                 };
                 let Some((bytes, mime, csp)) = found else { let _ = req.respond(tiny_http::Response::empty(404)); continue };
                 let mut resp = tiny_http::Response::from_data(bytes);
-                for (k, v) in [("Content-Type", Some(mime)), ("Cache-Control", Some("no-cache".to_string())), ("Content-Security-Policy", csp)] {
+                for (k, v) in [("Content-Type", Some(mime)), ("Cache-Control", Some("no-cache".to_string())), ("Referrer-Policy", Some("strict-origin-when-cross-origin".to_string())), ("Content-Security-Policy", csp)] {
                     if let Some(h) = v.and_then(|v| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).ok()) { resp.add_header(h); }
                 }
                 let _ = req.respond(resp);

@@ -1,6 +1,6 @@
 [package]
 name = "subcast-mobile"
-version = "1.0.0"
+version = "1.0.5"
 license = "AGPL-3.0-only"
 description = "SubCast · 声渡 — overseas podcasts and YouTube with bilingual subtitles and AI Q&A"
 authors = ["Qiaomu"]
@@ -51,6 +51,7 @@ rustls-pki-types = "1"
 webpki-roots = "1"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ring = "0.17"
 
 [features]
 # The App Store / TestFlight edition: YouTube only through YouTube's own player, never downloaded (App Review 5.2.3).

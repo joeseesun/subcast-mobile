@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-detect-clipboard-url"
+description = "Enables the detect_clipboard_url command without any pre-configured scope."
+commands.allow = ["detect_clipboard_url"]
+
+[[permission]]
+identifier = "deny-detect-clipboard-url"
+description = "Denies the detect_clipboard_url command without any pre-configured scope."
+commands.deny = ["detect_clipboard_url"]

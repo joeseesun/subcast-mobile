@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { answer, useConfirm } from "../lib/confirm";
+import { focusIfKeyboard } from "../lib/focus";
 import { t } from "../lib/i18n";
 
 /** Renders the pending ask() request, if any. Esc cancels, Enter confirms. */
@@ -8,7 +9,7 @@ export function ConfirmHost() {
   const ok = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!req) return;
-    ok.current?.focus();
+    focusIfKeyboard(ok.current);
     const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); answer(false); } };
     window.addEventListener("keydown", k, true);
     return () => window.removeEventListener("keydown", k, true);

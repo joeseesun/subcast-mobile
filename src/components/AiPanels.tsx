@@ -1,10 +1,11 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ChevronRight, Loader2, PenLine, RefreshCw, Settings2, Sparkles, Square, SquarePen } from "lucide-react";
+import { ArrowDown, ArrowUp, AudioLines, ChevronRight, Loader2, MessagesSquare, PenLine, RefreshCw, Settings2, Square, SquarePen, Zap } from "lucide-react";
 import { api, errorText, rawErrorText, type ChatMessage, type Episode } from "../lib/api";
-import { askEpisode, summaryPrompt, transcriptForModel, writeArticle } from "../lib/ai";
-import { t, tk } from "../lib/i18n";
+import { askEpisode, summaryPrompt, writeArticle } from "../lib/ai";
+import { buildAiTranscript, formatEpisodeContextBlock, resolveEpisodeAiContext, type EpisodeAiContext } from "../lib/episodeContext";
+import { t, tk, useLang } from "../lib/i18n";
 import { quickPrompts } from "../lib/settings";
 import { ChatPrefsDialog, ModelPicker, promptIcon, shortModel } from "./ChatTools";
 import { llmReady, useJobs } from "../lib/jobs";
@@ -16,7 +17,8 @@ import { ReadAloud } from "./ReadAloud";
 import { ExportArticlePDF } from "./ExportArticlePDF";
 import { ReadPrefsButton } from "./ReadPrefs";
 import { AnswerActions, HistoryMenu, QuestionActions, type ArchivedChat } from "./ChatActions";
-import { AskArt, PageArt, PlugArt } from "./Illustrations";
+import { AiConnectCard, NeedTranscriptCard } from "./AiEmptyGuide";
+import { PageArt } from "./Illustrations";
 import { MobileSheet } from "./MobileSheet";
 import type { QuickPrompt } from "../lib/settings";
 
@@ -29,33 +31,42 @@ function useConnected() {
   return ok;
 }
 
-function ConnectCard({ what }: { what: string }) {
-
-  return (
-    <div className="connect-card">
-      <PlugArt className="cc-art" />
-      <p className="es-title">{t("{what}还差一个模型", { what: t(what) })}</p>
-      <div className="row-actions center">
-        <button className="btn primary" onClick={() => { const s = useStore.getState(); void s.saveSettings({ chatProvider: s.settings.chatProvider || "deepseek" }); s.openSettings("model"); }}>{t("连接模型")}</button>
-      </div>
-    </div>
-  );
-}
-
 function useReady(ep: Episode) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
   const settings = useStore((s) => s.settings);
   const provider = providerFor(settings, "chat");
-  const context = () => transcriptForModel(transcript!.segments, translation?.items);
+  const [aiCtx, setAiCtx] = useState<EpisodeAiContext | null>(null);
+  useEffect(() => {
+    let active = true;
+    setAiCtx(null);
+    void resolveEpisodeAiContext(ep).then((c) => { if (active) setAiCtx(c); });
+    return () => { active = false; };
+  }, [ep.id, ep.notes]);
+  const hasContent = !!transcript || !!aiCtx?.officialDoc;
+  const isOfficial = !!aiCtx?.officialDoc;
+  const buildContext = async () => {
+    const ctx = aiCtx ?? await resolveEpisodeAiContext(ep);
+    const built = buildAiTranscript({
+      officialDoc: ctx.officialDoc,
+      segments: transcript?.segments,
+      translation: translation?.items,
+    });
+    return {
+      ...built,
+      contextBlock: formatEpisodeContextBlock(ep, ctx),
+      show: ctx.showName || ep.showTitle || "",
+    };
+  };
   // Errors that the settings window fixes carry `setup`, so the panel can offer a way there whatever the language.
   const setupError = (message: string) => Object.assign(new Error(message), { setup: true });
   const check = async () => {
-    if (!transcript) throw new Error(t("需要先有字幕才能提问"));
+    const ctx = aiCtx ?? await resolveEpisodeAiContext(ep);
+    if (!transcript && !ctx.officialDoc) throw new Error(t("需要先有字幕才能提问"));
     if (!provider?.model) throw setupError(t("请先在设置里选择模型"));
     if (provider.needsKey && !(await api.hasApiKey(provider.id))) throw setupError(t("请先在设置里填写「{name}」的 API Key", { name: t(provider.name) }));
   };
-  return { transcript, provider, context, check };
+  return { transcript, hasContent, isOfficial, provider, buildContext, check };
 }
 
 function useSeek(ep: Episode) {
@@ -96,7 +107,7 @@ function ThinkingState() {
   return (
     <div className="chat-thinking" role="status">
       <div className="chat-thinking-head">
-        <span className="chat-thinking-dot" aria-hidden><Sparkles size={13} /></span>
+        <span className="chat-thinking-dot" aria-hidden><AudioLines size={13} /></span>
         <span>{t(THINK_STEPS[step])}</span>
       </div>
       <div className="chat-thinking-bars" aria-hidden>
@@ -109,7 +120,7 @@ function ThinkingState() {
 }
 
 export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; onSubtitles: () => void; input: string; setInput: (text: string) => void }) {
-  const { transcript, provider, context, check } = useReady(ep);
+  const { hasContent, isOfficial, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   // A local agent (Claude Code…) is started in the background as the panel opens, so the first answer is quicker.
   const chatProvider = useStore((x) => x.settings.chatProvider);
@@ -162,7 +173,8 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
     chatAborts.set(ep.id, ctl);
     let partial = "";
     try {
-      const answer = await askEpisode({ provider: provider!, title: ep.title, show: ep.showTitle ?? "", transcript: context(), history, instruction: settings.chatPromptOn ? settings.chatPrompt : "", onDelta: (d) => { partial = d; putChat(ep.id, { streaming: d }); }, signal: ctl.signal });
+      const ctx = await buildContext();
+      const answer = await askEpisode({ provider: provider!, title: ep.title, show: ctx.show, transcript: ctx.text, contextBlock: ctx.contextBlock, isOfficial: ctx.isOfficial, history, instruction: settings.chatPromptOn ? settings.chatPrompt : "", onDelta: (d) => { partial = d; putChat(ep.id, { streaming: d }); }, signal: ctl.signal });
       // Some agents only stream and return an empty final answer: keep what was shown.
       const content = answer.trim() ? answer : partial;
       save([...history, { role: "assistant", content: content.trim() ? content : t("出错了：{error}", { error: t("模型没有返回内容，请重试或换一个模型") }), model }]);
@@ -199,7 +211,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
     saveArchive(messages.length ? [{ id: `${Date.now()}`, at: Date.now(), messages }, ...rest] : rest);
     save(c.messages);
   };
-  const blocked = !transcript || connected === false;
+  const blocked = !hasContent || connected === false;
   const empty = !messages.length && streaming == null;
   const askedBodies = new Set(messages.filter((m) => m.role === "user").map((m) => m.content.trim()));
   const followUps = prompts.filter((p) => !askedBodies.has(p.body.trim())).slice(0, 3);
@@ -208,14 +220,14 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
   return (
     <div className="chat">
       <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
-        {empty && !transcript && <div className="panel-empty"><AskArt /><p className="es-title">{t("先准备本集字幕")}</p><button className="btn primary" onClick={onSubtitles}>{t("查看字幕")}</button></div>}
-        {empty && transcript && connected === false && <ConnectCard what={tk("问答")} />}
-        {empty && transcript && connected !== false && (
+        {empty && !hasContent && <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="chat" connected={connected} onSubtitles={onSubtitles} /></div>}
+        {empty && hasContent && connected === false && <div className="ai-guide-wrap"><AiConnectCard feature="chat" /></div>}
+        {empty && hasContent && connected !== false && (
           <div className="chat-intro chat-hero-empty">
             <div className="chat-hero-head">
-              <span className="chat-hero-mark" aria-hidden><Sparkles size={18} /></span>
+              <span className="chat-hero-mark" aria-hidden><MessagesSquare size={20} strokeWidth={1.75} /></span>
               <h2 className="chat-hero-title">{t("问问这期节目")}</h2>
-              <p className="chat-hero-sub">{t("基于本期完整文字稿 · 点击时间戳直达原话")}</p>
+              <p className="chat-hero-sub">{isOfficial ? t("基于官网校对文字稿 · 点击时间戳直达原话") : t("基于本期完整文字稿 · 点击时间戳直达原话")}</p>
             </div>
             <div className="prompt-grid">
               {prompts.slice(0, 4).map((p) => {
@@ -252,7 +264,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
         ) : (
           <div key={i} className={`msg-wrap assistant ${i === messages.length - 1 ? "last" : ""}`}>
             <div className="ai-turn-head">
-              <span className="ai-turn-badge" aria-hidden><Sparkles size={12} /></span>
+              <span className="ai-turn-badge" aria-hidden><AudioLines size={12} /></span>
               <span className="ai-turn-model">{m.model || activeModelLabel || "AI"}</span>
             </div>
             <div className="msg assistant"><Markdown text={m.content} onSeek={seek} /></div>
@@ -279,7 +291,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
         {streaming != null && (
           <div className="msg-wrap assistant last">
             <div className="ai-turn-head">
-              <span className="ai-turn-badge is-live" aria-hidden><Sparkles size={12} /></span>
+              <span className="ai-turn-badge is-live" aria-hidden><AudioLines size={12} /></span>
               <span className="ai-turn-model">{activeModelLabel || "AI"}</span>
             </div>
             <div className={`msg assistant ${streaming ? "is-streaming" : ""}`}>
@@ -300,7 +312,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
             <div className="chat-capsule-bar">
               <div className="chat-capsule-tools">
                 <ModelPicker disabled={connected === false} />
-                <button type="button" className="capsule-icon-btn" aria-label={t("快捷提问")} disabled={blocked || streaming != null} onClick={() => setPromptSheet(true)}><Sparkles size={16} /></button>
+                <button type="button" className="capsule-icon-btn" aria-label={t("快捷提问")} disabled={blocked || streaming != null} onClick={() => setPromptSheet(true)}><Zap size={16} /></button>
                 <HistoryMenu archive={archive} ep={ep} current={messages} onRestore={restore} onDelete={(id) => saveArchive(archive.filter((x) => x.id !== id))} />
                 {messages.length > 0 && streaming == null && (
                   <button type="button" className="capsule-icon-btn" aria-label={t("新对话")} title={t("开始新对话，当前对话存进历史")} onClick={newChat}><SquarePen size={16} /></button>
@@ -338,7 +350,7 @@ const putGuide = (id: string, p: Partial<GuideJob>) => useGuides.setState((s) =>
 
 export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
   const documentContent = useRef<HTMLDivElement>(null);
-  const { transcript, provider, context, check } = useReady(ep);
+  const { transcript, hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
   const job = useGuides((s) => s[ep.id]);
@@ -347,20 +359,37 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   const error = job?.error ?? null;
   const needsSetup = !!job?.needsSetup;
   const checking = !!job?.checking;
+  const uiLang = useLang((s) => s.lang);
 
   useEffect(() => {
     if (useGuides.getState()[ep.id]?.streaming != null) return;
     void (async () => {
-      const [v, from] = await Promise.all([api.getBlob(ep.id, "summary"), api.getBlob(ep.id, "summary-from")]);
+      const [v, from, savedLang] = await Promise.all([
+        api.getBlob(ep.id, "summary"),
+        api.getBlob(ep.id, "summary-from"),
+        api.getBlob(ep.id, "summary-lang"),
+      ]);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
-      if (v) { putGuide(ep.id, { summary: v, shared: from === "shared" }); return; }
+      const TC_HINT = /[這為們會時說對學機產經實現點從進過還邊開關體業動問題應該與並將讓給]/g; // i18n-ignore
+      const SC_HINT = /[这为们会时说对学机产经实现点从进过还边开关体业动问题应该与并将让给]/g; // i18n-ignore
+      const legacyWrongScript = (() => {
+        if (savedLang || from !== "shared" || !v) return false;
+        const tc = v.match(TC_HINT)?.length ?? 0;
+        const sc = v.match(SC_HINT)?.length ?? 0;
+        return (uiLang === "zh-CN" && tc >= 5 && tc >= sc * 2) || (uiLang === "zh-TW" && sc >= 5 && sc >= tc * 2);
+      })();
+      const langMatches = savedLang ? savedLang === uiLang : !legacyWrongScript;
+      if (v && (from !== "shared" || langMatches)) {
+        putGuide(ep.id, { summary: v, shared: from === "shared" });
+        return;
+      }
       // Someone may have shared one: checked before offering to generate (and pay for) it.
       putGuide(ep.id, { summary: null, checking: true });
-      const hit = await api.sharedGuide(ep.id).catch(() => null);
+      const hit = await api.sharedGuide(ep.id, uiLang).catch(() => null);
       if (useGuides.getState()[ep.id]?.streaming != null) return;
       putGuide(ep.id, { checking: false, ...(hit ? { summary: hit, shared: true } : {}) });
     })();
-  }, [ep.id, transcript]);
+  }, [ep.id, transcript, uiLang]);
 
   const run = async () => {
     if (useGuides.getState()[ep.id]?.streaming != null) return;
@@ -370,13 +399,15 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       await check();
       guideAborts.set(ep.id, ctl);
       putGuide(ep.id, { streaming: "" });
-      const text = await askEpisode({ provider: provider!, title: ep.title, show: ep.showTitle ?? "", transcript: context(), history: [{ role: "user", content: summaryPrompt(transcript?.segments[transcript.segments.length - 1]?.end ?? ep.duration) }], onDelta: (d) => putGuide(ep.id, { streaming: d }), signal: ctl.signal });
+      const ctx = await buildContext();
+      const text = await askEpisode({ provider: provider!, title: ep.title, show: ctx.show, transcript: ctx.text, contextBlock: ctx.contextBlock, isOfficial: ctx.isOfficial, history: [{ role: "user", content: summaryPrompt(transcript?.segments[transcript.segments.length - 1]?.end ?? ep.duration) }], onDelta: (d) => putGuide(ep.id, { streaming: d }), signal: ctl.signal });
       // Some agents only stream: keep what arrived if the final answer comes back empty.
       const out = text.trim() ? text : (useGuides.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
       putGuide(ep.id, { summary: out, shared: false });
       await api.setBlob(ep.id, "summary", out);
-      void api.shareGuide(ep.id, out, `${provider!.name} · ${provider!.model}`).catch(() => {});
+      void api.setBlob(ep.id, "summary-lang", uiLang);
+      void api.shareGuide(ep.id, out, `${provider!.name} · ${provider!.model}`, uiLang).catch(() => {});
     } catch (e) {
       if (ctl.signal.aborted) {
         const partial = useGuides.getState()[ep.id]?.streaming?.trim();
@@ -392,8 +423,8 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   const stop = () => guideAborts.get(ep.id)?.abort();
 
   const text = streaming ?? summary;
-  if (!text && !checking && !transcript) return <div className="panel-empty"><PageArt /><p className="es-title">{t("先准备本集字幕")}</p><button className="btn primary" onClick={onSubtitles}>{t("查看字幕")}</button></div>;
-  if (!text && connected === false) return <div className="panel-empty"><ConnectCard what={tk("导读")} /></div>;
+  if (!text && !checking && !hasContent) return <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="summary" connected={connected} onSubtitles={onSubtitles} /></div>;
+  if (!text && connected === false) return <div className="ai-guide-wrap"><AiConnectCard feature="summary" /></div>;
   if (!text && streaming != null) {
     return (
       <div className="panel-empty guide-wait" role="status">
@@ -410,10 +441,11 @@ export function SummaryPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       <div className="panel-empty">
         <PageArt />
         <p className="es-title">{t("一键中文导读")}</p>
+        <p className="muted small">{t("提炼核心观点、结构脉络与带时间戳的关键原话")}</p>
         {error && <p className="error-text">{error}</p>}
         {error && needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("model")}>{t("去设置")}</button>}
-        <button className="btn primary" onClick={run} disabled={!transcript || streaming != null}>{streaming != null ? t("正在生成…") : t("生成导读")}</button>
-        {!transcript && <p className="muted small">{t("字幕准备好后可以生成。")}</p>}
+        <button className="btn primary" onClick={run} disabled={!hasContent || streaming != null}>{streaming != null ? t("正在生成…") : t("生成导读")}</button>
+        {!hasContent && <p className="muted small">{t("字幕准备好后可以生成。")}</p>}
       </div>
     );
   }
@@ -447,7 +479,7 @@ const putArticle = (id: string, p: Partial<GuideJob>) => useArticles.setState((s
  *  乔木写作 style, kept with the episode. Section headings carry the time they start, so they play from there. */
 export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () => void }) {
   const documentContent = useRef<HTMLDivElement>(null);
-  const { transcript, provider, context, check } = useReady(ep);
+  const { hasContent, provider, buildContext, check } = useReady(ep);
   const connected = useConnected();
   const seek = useSeek(ep);
   const job = useArticles((s) => s[ep.id]);
@@ -466,7 +498,8 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       await check();
       articleAborts.set(ep.id, ctl);
       putArticle(ep.id, { streaming: "" });
-      const text = await writeArticle({ provider: provider!, title: ep.title, show: ep.showTitle ?? "", transcript: context(), onDelta: (d) => putArticle(ep.id, { streaming: d }), signal: ctl.signal });
+      const ctx = await buildContext();
+      const text = await writeArticle({ provider: provider!, title: ep.title, show: ctx.show, transcript: ctx.text, contextBlock: ctx.contextBlock, onDelta: (d) => putArticle(ep.id, { streaming: d }), signal: ctl.signal });
       const out = text.trim() ? text : (useArticles.getState()[ep.id]?.streaming ?? "");
       if (!out.trim()) throw new Error(t("模型没有返回内容，请重试或换一个模型"));
       putArticle(ep.id, { summary: out });
@@ -485,8 +518,8 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
   };
   const stop = () => articleAborts.get(ep.id)?.abort();
   const text = streaming ?? article;
-  if (!text && !transcript) return <div className="panel-empty"><PageArt /><p className="es-title">{t("这一集还没有精读")}</p><p className="muted small">{t("有了字幕，就能用 AI 写一篇精读。")}</p><button className="btn primary" onClick={onSubtitles}>{t("查看字幕")}</button></div>;
-  if (!text && connected === false) return <div className="panel-empty"><ConnectCard what={tk("精读")} /></div>;
+  if (!text && !hasContent) return <div className="ai-guide-wrap"><NeedTranscriptCard ep={ep} feature="article" connected={connected} onSubtitles={onSubtitles} /></div>;
+  if (!text && connected === false) return <div className="ai-guide-wrap"><AiConnectCard feature="article" /></div>;
   if (!text && streaming != null) return (
     <div className="panel-empty guide-wait" role="status">
       <PageArt writing />
@@ -502,7 +535,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
       <p className="muted small">{t("用全文字幕写一篇好读的中文文章：有钩子、有小标题、每节能点回原处播放。")}</p>
       {error && <p className="error-text">{error}</p>}
       {error && job?.needsSetup && <button className="btn" onClick={() => useStore.getState().openSettings("model")}>{t("去设置")}</button>}
-      <button className="btn primary" onClick={run}><Sparkles size={16} /> {t("用 AI 写一篇精读")}</button>
+      <button className="btn primary" onClick={run}><PenLine size={16} /> {t("用 AI 写一篇精读")}</button>
     </div>
   );
   const [first, ...rest] = text.split("\n");

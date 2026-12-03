@@ -15,6 +15,7 @@
     "opener:default",
     "mobile:default",
     "allow-add-subscription",
+    "allow-youtube-channel-feed",
     "allow-refresh-show",
     "allow-refresh-all",
     "allow-list-shows",
@@ -24,10 +25,15 @@
     "allow-get-episode",
     "allow-remove-show",
     "allow-set-progress",
+    "allow-set-watched",
+    "allow-mark-show-watched",
     "allow-search-podcasts",
     "allow-search-show",
+    "allow-search-library",
+    "allow-library-stats",
     "allow-load-transcript",
     "allow-fetch-official-transcript",
+    "allow-official-transcript-doc",
     "allow-transcribe",
     "allow-cancel-job",
     "allow-get-blob",
@@ -72,7 +78,12 @@
     "allow-sync-icloud-pick-folder",
     "allow-sync-icloud-clear-folder",
     "allow-sync-webdav-test",
-    "allow-sync-run"
+    "allow-sync-run",
+    "allow-sync-cloud-info",
+    "allow-sync-cloud-create",
+    "allow-sync-cloud-join",
+    "allow-sync-cloud-leave",
+    "allow-take-pending-urls"
   ],
   "remote": {
     "urls": [

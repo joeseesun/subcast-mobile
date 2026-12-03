@@ -50,6 +50,11 @@ android {
             )
         }
     }
+    // The Google Play edition (scripts/android-apk.sh --store sets VITE_STORE=1) must not declare
+    // REQUEST_INSTALL_PACKAGES: Play forbids apps that update themselves. This overlay removes it at manifest merge.
+    if (System.getenv("VITE_STORE") == "1") {
+        sourceSets.getByName("release").manifest.srcFile("src/store/AndroidManifest.xml")
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8

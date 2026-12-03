@@ -1,6 +1,8 @@
+mod ai_sync;
 mod asr;
 mod asr_context;
 mod cloud;
+mod curated_video;
 mod db;
 mod edge_tts;
 mod feeds;
@@ -36,6 +38,12 @@ pub struct AppState {
     pub(crate) db: Mutex<Connection>,
     pub(crate) data: PathBuf,
     pub(crate) jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(crate) pending_urls: Mutex<Vec<String>>,
+}
+
+#[tauri::command]
+fn take_pending_urls(state: State<'_, AppState>) -> Vec<String> {
+    std::mem::take(&mut *state.pending_urls.lock().unwrap())
 }
 
 impl AppState {
@@ -70,43 +78,118 @@ pub(crate) fn store(state: &AppState, show: &Show, eps: &[Episode]) -> Res<()> {
     store_count(state, show, eps).map(|_| ())
 }
 
+async fn with_youtube_avatar(mut show: Show, existing: Option<String>) -> Show {
+    if show.kind != "youtube" {
+        return show;
+    }
+    if existing.as_deref().is_some_and(|c| c.starts_with("data:image/")) {
+        show.cover = existing;
+        return show;
+    }
+    if let Ok(Some(avatar)) =
+        tokio::time::timeout(std::time::Duration::from_secs(4), feeds::youtube_channel_avatar(&show.feed_url)).await
+    {
+        show.cover = Some(avatar);
+    }
+    show
+}
+
 /// Fetches any subscription's latest state. 乔木精读 channels also bring curated Chinese titles, which go straight
 /// into the translation cache so the UI shows them instead of machine translations.
 async fn fetch_any(state: &AppState, feed_url: &str, kind: &str) -> anyhow::Result<(Show, Vec<Episode>)> {
     if kind == "qiaomu" {
-        let ch = if let Some(id) = qiaomu::rss_source_id(feed_url) {
+        let (source_id, ch) = if let Some(id) = qiaomu::rss_source_id(feed_url) {
             let known = db::guids_with_media(&state.db.lock().unwrap(), &short_hash(feed_url, 16)).unwrap_or_default();
-            qiaomu::rss_channel(&id, &known).await?
+            (id.clone(), qiaomu::rss_channel(&id, &known).await?)
         } else {
             let id = qiaomu::site_id(feed_url).ok_or_else(|| anyhow::anyhow!("不是精读频道"))?;
-            qiaomu::channel(&id).await?
+            (id.clone(), qiaomu::channel(&id).await?)
         };
         let conn = state.db.lock().unwrap();
+        if ch.videos_checked || curated_video::is_audio_only(&source_id) {
+            let _ = db::clear_show_videos(&conn, &ch.show.id);
+        }
         for (orig, zh) in &ch.zh_titles { let _ = db::tr_put(&conn, &short_hash(&format!("zh-CN|{orig}"), 24), zh); }
         for (ep_id, entry_id) in &ch.rss_rewrites { let _ = db::set_blob(&conn, ep_id, "rss-rewrite-id", entry_id); }
         return Ok((ch.show, ch.episodes));
     }
-    feeds::fetch_show(feed_url, kind).await
+    let (show, mut eps) = feeds::fetch_show(feed_url, kind).await?;
+    if let Some(src_id) = qiaomu::source_id_for_upstream(feed_url) {
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            curated_video::fill(src_id, &show.title, &mut eps),
+        )
+        .await
+        .unwrap_or(false);
+        if checked || curated_video::is_audio_only(src_id) {
+            let _ = db::clear_show_videos(&state.db.lock().unwrap(), &show.id);
+        }
+    }
+    Ok((show, eps))
 }
 
 async fn single_youtube(state: &AppState, video_id: &str) -> Res<Episode> {
-    let info = youtube::video_info(video_id).await.map_err(e)?;
+    let id = short_hash(&format!("single:{video_id}"), 20);
+    {
+        let conn = state.db.lock().unwrap();
+        if let Some(episode) = db::get_episode(&conn, &id).map_err(e)? { return Ok(episode); }
+        if let Some(episode) = db::subscribed_youtube_episode(&conn, video_id).map_err(e)? { return Ok(episode); }
+    }
+    let (title, notes, duration, feed, author_url) = match youtube::video_info(video_id).await {
+        Ok(info) => (info.title, format!("{}\n\n{}", info.author, info.description), info.duration,
+            info.channel_id.as_deref().map(feeds::channel_feed),
+            info.channel_id.is_none().then_some(info.author_url).flatten()),
+        Err(_) => {
+            let author = youtube::video_author(video_id).await.map_err(e)?;
+            (author.title, author.author_name, None, None, Some(author.author_url))
+        }
+    };
     let ep = Episode {
-        id: short_hash(&format!("single:{video_id}"), 20),
+        id,
         show_id: "single".into(),
         guid: video_id.into(),
-        title: if info.title.is_empty() { video_id.to_string() } else { info.title },
+        title,
         published: Some(now_ms()),
-        duration: info.duration,
+        duration,
         video_id: Some(video_id.into()),
         link: Some(format!("https://www.youtube.com/watch?v={video_id}")),
         cover: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
-        notes: Some(format!("{}\n\n{}", info.author, info.description)),
+        notes: Some(notes),
         ..Default::default()
     };
     let mut conn = state.db.lock().unwrap();
     db::upsert_episodes(&mut conn, std::slice::from_ref(&ep)).map_err(e)?;
+    if let Some(feed) = feed { db::set_blob(&conn, &ep.id, "youtube-channel-feed", &feed).map_err(e)?; }
+    if let Some(url) = author_url { db::set_blob(&conn, &ep.id, "single-author-url", &url).map_err(e)?; }
     Ok(db::get_episode(&conn, &ep.id).map_err(e)?.unwrap_or(ep))
+}
+
+#[tauri::command]
+async fn youtube_channel_feed(state: State<'_, AppState>, video_id: String) -> Res<String> {
+    if !feeds::is_youtube_video_id(&video_id) { return Err("没有在这个页面找到 YouTube 频道".into()); }
+    let id = short_hash(&format!("single:{video_id}"), 20);
+    let author_url = {
+        let conn = state.db.lock().unwrap();
+        if let Some(feed) = db::get_blob(&conn, &id, "youtube-channel-feed").map_err(e)? {
+            if feeds::youtube_channel_id_from_feed(&feed).is_some() { return Ok(feed); }
+        }
+        db::get_blob(&conn, &id, "single-author-url").map_err(e)?
+    };
+    let url = match author_url {
+        Some(url) => url,
+        None => youtube::video_author(&video_id).await.map_err(e)?.author_url,
+    };
+    let parsed = reqwest::Url::parse(&url).map_err(e)?;
+    if !matches!(parsed.host_str(), Some("www.youtube.com" | "youtube.com" | "m.youtube.com")) {
+        return Err("没有在这个页面找到 YouTube 频道".into());
+    }
+    let feeds::Source::Feed(feed) = feeds::resolve(&url).await.map_err(e)? else {
+        return Err("没有在这个页面找到 YouTube 频道".into());
+    };
+    let channel = feeds::youtube_channel_id_from_feed(&feed).ok_or("没有在这个页面找到 YouTube 频道")?;
+    let feed = feeds::channel_feed(&channel);
+    db::set_blob(&state.db.lock().unwrap(), &id, "youtube-channel-feed", &feed).map_err(e)?;
+    Ok(feed)
 }
 
 pub(crate) enum Fetched { Show(Show, Vec<Episode>), Single(Episode) }
@@ -132,26 +215,93 @@ pub(crate) async fn fetch_input(state: &AppState, input: &str) -> Res<Fetched> {
             let ep = db::get_episode(&conn, &ep.id).map_err(e)?.unwrap_or(ep);
             return Ok(Fetched::Single(ep));
         }
-        feeds::Source::Xiaoyuzhou(url) => feeds::xiaoyuzhou_show(&url).await.map_err(e)?,
-        feeds::Source::Feed(url) => match feeds::fetch_show(&url, "podcast").await {
-            Ok(r) if !r.1.is_empty() => r,
-            // A channel with no long-form videos: fall back to everything it uploads.
-            other if url.contains("playlist_id=UULF") => {
-                let all = url.replace("playlist_id=UULF", "channel_id=UC");
-                match feeds::fetch_show(&all, "podcast").await { Ok(r) => r, Err(err) => return Err(other.err().map(e).unwrap_or_else(|| e(err))) }
+        feeds::Source::Xiaoyuzhou(url) => {
+            let (show, mut eps) = feeds::xiaoyuzhou_show(&url).await.map_err(e)?;
+            if let Some(src_id) = qiaomu::source_id_for_upstream(&url) {
+                let checked = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    curated_video::fill(src_id, &show.title, &mut eps),
+                )
+                .await
+                .unwrap_or(false);
+                if checked {
+                    let _ = db::clear_show_videos(&state.db.lock().unwrap(), &show.id);
+                }
             }
-            other => other.map_err(e)?,
-        },
+            (show, eps)
+        }
+        feeds::Source::Feed(url) => feeds::fetch_show(&url, "podcast").await.map_err(e)?,
     };
     if eps.is_empty() { return Err("这个订阅源里没有可播放的节目".into()); }
     Ok(Fetched::Show(show, eps))
 }
 
+async fn fetch_with_fallback(
+    state: &AppState,
+    input: &str,
+    html_url: Option<&str>,
+    title: Option<&str>,
+) -> Res<Fetched> {
+    let primary_err = match tokio::time::timeout(std::time::Duration::from_secs(20), fetch_input(state, input)).await {
+        Ok(Ok(fetched)) => return Ok(fetched),
+        Ok(Err(err)) => err,
+        Err(_) => String::from("请求超时，请检查网络或稍后重试"),
+    };
+    if let Some(html) = html_url.map(str::trim).filter(|h| !h.is_empty() && *h != input.trim()) {
+        if let Ok(Ok(fetched)) = tokio::time::timeout(std::time::Duration::from_secs(15), fetch_input(state, html)).await {
+            return Ok(fetched);
+        }
+    }
+    if let Some(name) = title.map(str::trim).filter(|t| t.chars().count() >= 2) {
+        if let Ok(Ok(Some(recovered))) = tokio::time::timeout(std::time::Duration::from_secs(10), feeds::find_show_by_exact_title(name)).await {
+            if recovered != input.trim() && Some(recovered.as_str()) != html_url.map(str::trim) {
+                if let Ok(Ok(fetched)) = tokio::time::timeout(std::time::Duration::from_secs(15), fetch_input(state, &recovered)).await {
+                    return Ok(fetched);
+                }
+            }
+        }
+    }
+    Err(primary_err)
+}
+
 #[tauri::command]
-async fn add_subscription(state: State<'_, AppState>, input: String) -> Res<Added> {
-    match fetch_input(&state, &input).await? {
+async fn add_subscription(
+    state: State<'_, AppState>,
+    input: String,
+    html_url: Option<String>,
+    title: Option<String>,
+) -> Res<Added> {
+    let fetched = fetch_with_fallback(&state, &input, html_url.as_deref(), title.as_deref()).await?;
+    match fetched {
         Fetched::Single(ep) => Ok(Added { show: None, episode: Some(ep) }),
-        Fetched::Show(show, eps) => { store(&state, &show, &eps)?; Ok(Added { show: Some(show), episode: None }) }
+        Fetched::Show(mut show, mut eps) => {
+            if let Some(channel) = feeds::youtube_channel_id_from_feed(&show.feed_url) {
+                let existing = {
+                    let conn = state.db.lock().unwrap();
+                    db::list_shows(&conn).map_err(e)?.into_iter().find(|existing|
+                        feeds::youtube_channel_id_from_feed(&existing.feed_url).as_deref() == Some(channel.as_str()))
+                };
+                let existing_cover = if let Some(existing) = existing {
+                    show.id = existing.id;
+                    show.feed_url = existing.feed_url;
+                    for episode in &mut eps {
+                        episode.id = short_hash(&format!("{}:{}", show.id, episode.guid), 20);
+                        episode.show_id = show.id.clone();
+                    }
+                    existing.cover
+                } else {
+                    None
+                };
+                show = with_youtube_avatar(show, existing_cover).await;
+                let mut conn = state.db.lock().unwrap();
+                db::upsert_show(&conn, &show).map_err(e)?;
+                db::upsert_episodes(&mut conn, &eps).map_err(e)?;
+            } else {
+                show = with_youtube_avatar(show, None).await;
+                store(&state, &show, &eps)?;
+            }
+            Ok(Added { show: Some(show), episode: None })
+        }
     }
 }
 
@@ -187,6 +337,17 @@ async fn preview_show(state: State<'_, AppState>, input: String) -> Res<Preview>
     match fetch_input(&state, &input).await? {
         Fetched::Single(_) => Err("这是单集链接，不是频道".into()),
         Fetched::Show(show, eps) => {
+            let existing_cover = if show.kind == "youtube" {
+                let conn = state.db.lock().unwrap();
+                db::get_show(&conn, &show.id).ok().flatten().and_then(|s| s.cover).or_else(|| {
+                    db::get_blob(&conn, &show.id, "show-json").ok().flatten()
+                        .and_then(|j| serde_json::from_str::<Show>(&j).ok())
+                        .and_then(|s| s.cover)
+                })
+            } else {
+                None
+            };
+            let show = with_youtube_avatar(show, existing_cover).await;
             let mut conn = state.db.lock().unwrap();
             db::upsert_episodes(&mut conn, &eps).map_err(e)?;
             if show.kind == "qiaomu" {
@@ -205,7 +366,7 @@ async fn preview_show(state: State<'_, AppState>, input: String) -> Res<Preview>
 async fn refresh_show(state: State<'_, AppState>, id: String) -> Res<Show> {
     let show = db::get_show(&state.db.lock().unwrap(), &id).map_err(e)?.ok_or("节目不存在")?;
     let (fresh, eps) = fetch_any(&state, &show.feed_url, &show.kind).await.map_err(e)?;
-    let fresh = Show { id: show.id.clone(), kind: show.kind.clone(), ..fresh };
+    let fresh = with_youtube_avatar(Show { id: show.id.clone(), kind: show.kind.clone(), ..fresh }, show.cover).await;
     store(&state, &fresh, &eps)?;
     Ok(fresh)
 }
@@ -231,7 +392,7 @@ async fn refresh_all(state: State<'_, AppState>) -> Res<Refreshed> {
                     let conn = state.db.lock().unwrap();
                     eps.iter().filter(|x| conn.query_row("SELECT 1 FROM episodes WHERE id=?1", [&x.id], |_| Ok(())).is_ok()).count()
                 };
-                let fresh = Show { id: s.id.clone(), kind: s.kind.clone(), ..fresh };
+                let fresh = with_youtube_avatar(Show { id: s.id.clone(), kind: s.kind.clone(), ..fresh }, s.cover.clone()).await;
                 if let Ok(reconciled) = store_count(&state, &fresh, &eps) {
                     ok += 1;
                     fresh_eps += eps.len().saturating_sub(known).saturating_sub(reconciled);
@@ -312,6 +473,368 @@ fn snippet(text: &str, word: &str) -> String {
     format!("{}{}{}", if from > 0 { "…" } else { "" }, chars[from..to].iter().collect::<String>(), if to < chars.len() { "…" } else { "" })
 }
 
+fn snippet_around(text: &str, tokens: &[String], max_chars: usize) -> String {
+    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= max_chars { return cleaned; }
+    let lower: String = chars.iter().collect::<String>().to_lowercase();
+    let at = tokens.iter().filter_map(|t| lower.find(t.as_str())).min().map(|b| lower[..b].chars().count()).unwrap_or(0);
+    let from = at.saturating_sub(max_chars / 3);
+    let to = (from + max_chars).min(chars.len());
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, chars[from..to].iter().collect::<String>(), if to < chars.len() { "…" } else { "" })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryHit {
+    episode: Episode,
+    show_title: String,
+    source: &'static str,
+    time: Option<f64>,
+    snippet: String,
+    score: f64,
+}
+
+fn extract_library_tokens(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &["什么", "怎么", "怎样", "为什么", "哪些", "哪个", "关于", "是否", "如何", "我们", "他们", "这个", "那个", "最近", "里面", "其中", "以及", "还是", "或者", "没有", "可以"]; // i18n-ignore
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk = String::new();
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let s = buf.to_lowercase();
+            if !out.contains(&s) { out.push(s); }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        let chs: Vec<char> = buf.chars().collect();
+        if chs.len() >= 2 {
+            if chs.len() <= 6 {
+                let s: String = chs.iter().collect();
+                if !STOP.contains(&s.as_str()) && !out.contains(&s) { out.push(s); }
+            } else {
+                for w in chs.windows(2) {
+                    let s: String = w.iter().collect();
+                    if !STOP.contains(&s.as_str()) && !out.contains(&s) { out.push(s); }
+                }
+            }
+        }
+        buf.clear();
+    };
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut tokens);
+            ascii.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk, &mut tokens);
+    tokens
+}
+
+fn token_score(text: &str, tokens: &[String]) -> f64 {
+    if tokens.is_empty() { return 1.0; }
+    let lower = text.to_lowercase();
+    let hits = tokens.iter().filter(|t| lower.contains(t.as_str())).count();
+    if hits == 0 { return 0.0; }
+    hits as f64 / tokens.len() as f64
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexedShow {
+    id: String,
+    title: String,
+    count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryStats {
+    indexed_episodes: usize,
+    indexed_shows: usize,
+    shows: Vec<IndexedShow>,
+}
+
+fn library_stats_inner(conn: &Connection) -> anyhow::Result<LibraryStats> {
+    let shows: HashMap<String, String> = db::list_shows(conn)?.into_iter().map(|s| (s.id, s.title)).collect();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT episode_id FROM transcripts
+         UNION
+         SELECT DISTINCT episode_id FROM blobs WHERE kind IN ('summary','deep-read','article','ai-quotes','official-doc')",
+    )?;
+    let mut ids: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if let Some(raw_notes) = db::get_blob(conn, "_app", "notes")? {
+        if let Ok(notes) = serde_json::from_str::<Vec<Value>>(&raw_notes) {
+            for n in notes {
+                if let Some(ep_id) = n["episodeId"].as_str() {
+                    ids.insert(ep_id.to_string());
+                }
+            }
+        }
+    }
+    let eps = db::list_episodes(conn, None, 2000)?;
+    let mut show_counts: HashMap<String, (String, usize)> = HashMap::new();
+    let mut indexed_episodes = 0usize;
+    for ep in eps {
+        if !ids.contains(&ep.id) { continue; }
+        indexed_episodes += 1;
+        let title = shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default();
+        if ep.show_id == "single" || title.is_empty() { continue; }
+        let entry = show_counts.entry(ep.show_id).or_insert((title, 0));
+        entry.1 += 1;
+    }
+    let mut list: Vec<IndexedShow> = show_counts
+        .into_iter()
+        .map(|(id, (title, count))| IndexedShow { id, title, count })
+        .collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.title.cmp(&b.title)));
+    Ok(LibraryStats {
+        indexed_episodes,
+        indexed_shows: list.len(),
+        shows: list,
+    })
+}
+
+#[tauri::command(async)]
+fn library_stats(state: State<'_, AppState>) -> Res<LibraryStats> {
+    library_stats_inner(&state.db.lock().unwrap()).map_err(e)
+}
+
+#[tauri::command(async)]
+fn search_library(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+    show_ids: Option<Vec<String>>,
+    since_ms: Option<i64>,
+    mode: Option<String>,
+    extra_terms: Option<Vec<String>>,
+) -> Res<Vec<LibraryHit>> {
+    search_library_inner(
+        &state.db.lock().unwrap(),
+        &query,
+        limit.unwrap_or(16),
+        show_ids.as_deref(),
+        since_ms,
+        mode.as_deref(),
+        extra_terms.as_deref(),
+    )
+    .map_err(e)
+}
+
+fn search_library_inner(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    show_ids: Option<&[String]>,
+    since_ms: Option<i64>,
+    mode: Option<&str>,
+    extra_terms: Option<&[String]>,
+) -> anyhow::Result<Vec<LibraryHit>> {
+    let mut tokens = extract_library_tokens(query);
+    if let Some(extra) = extra_terms {
+        for raw in extra {
+            for t in extract_library_tokens(raw) {
+                if !tokens.contains(&t) { tokens.push(t); }
+            }
+        }
+    }
+    let highlights_only = mode == Some("highlights");
+    let force_overview = mode == Some("overview");
+    let search_tokens: Vec<String> = if force_overview { Vec::new() } else { tokens };
+    let tags = regex::Regex::new(r"<[^>]+>").unwrap();
+    let shows: HashMap<String, String> = db::list_shows(conn)?.into_iter().map(|s| (s.id, s.title)).collect();
+    let show_filter: Option<std::collections::HashSet<&str>> = show_ids
+        .filter(|s| !s.is_empty())
+        .map(|s| s.iter().map(|x| x.as_str()).collect());
+    let eps: Vec<Episode> = db::list_episodes(conn, None, 2000)?
+        .into_iter()
+        .filter(|ep| {
+            if let Some(ref f) = show_filter {
+                if !f.contains(ep.show_id.as_str()) { return false; }
+            }
+            if let Some(cutoff) = since_ms {
+                if ep.published.unwrap_or(0) < cutoff { return false; }
+            }
+            true
+        })
+        .collect();
+    let ep_map: HashMap<String, Episode> = eps.iter().map(|e| (e.id.clone(), e.clone())).collect();
+    let mut hits: Vec<LibraryHit> = Vec::new();
+
+    if let Some(raw_notes) = db::get_blob(conn, "_app", "notes")? {
+        if let Ok(notes) = serde_json::from_str::<Vec<Value>>(&raw_notes) {
+            for n in notes {
+                let Some(ep_id) = n["episodeId"].as_str() else { continue };
+                let Some(ep) = ep_map.get(ep_id) else { continue };
+                let parts = [
+                    n["summary"].as_str().unwrap_or(""),
+                    n["zh"].as_str().unwrap_or(""),
+                    n["orig"].as_str().unwrap_or(""),
+                ];
+                let joined = parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
+                if joined.is_empty() { continue; }
+                let s = token_score(&joined, &search_tokens);
+                if s > 0.0 {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default(),
+                        source: "note",
+                        time: n["time"].as_f64(),
+                        snippet: snippet_around(&joined, &search_tokens, 320),
+                        score: s * 1.35 + 0.05,
+                    });
+                }
+            }
+        }
+    }
+
+    for ep in &eps {
+        let show_title = shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default();
+        if let Some(raw_quotes) = db::get_blob(conn, &ep.id, "ai-quotes")? {
+            if let Ok(quotes) = serde_json::from_str::<Vec<Value>>(&raw_quotes) {
+                let mut best_q: Option<(f64, Value, String)> = None;
+                for q in quotes {
+                    let parts = [
+                        q["speaker"].as_str().unwrap_or(""),
+                        q["zh"].as_str().unwrap_or(""),
+                        q["orig"].as_str().unwrap_or(""),
+                        q["note"].as_str().unwrap_or(""),
+                    ];
+                    let joined = parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+                    if joined.is_empty() { continue; }
+                    let s = token_score(&joined, &search_tokens);
+                    if s > 0.0 && best_q.as_ref().is_none_or(|(b, _, _)| s > *b) {
+                        best_q = Some((s, q, joined));
+                    }
+                }
+                if let Some((s, q, joined)) = best_q {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: "quote",
+                        time: q["start"].as_f64(),
+                        snippet: snippet_around(&joined, &search_tokens, 320),
+                        score: s * 1.32,
+                    });
+                }
+            }
+        }
+        for (blob_kind, label, weight) in [("summary", "summary", 1.2), ("deep-read", "deep", 1.1), ("article", "deep", 1.15), ("official-doc", "transcript", 1.22)] {
+            if let Some(raw) = db::get_blob(conn, &ep.id, blob_kind)? {
+                let plain = tags.replace_all(&raw, " ").to_string();
+                let s = token_score(&plain, &search_tokens);
+                if s > 0.0 {
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: label,
+                        time: None,
+                        snippet: snippet_around(&plain, &search_tokens, 340),
+                        score: s * weight,
+                    });
+                }
+            }
+        }
+        if !highlights_only && ep.has_transcript && !search_tokens.is_empty() {
+            if let Ok(Some(tr)) = db::get_transcript(conn, &ep.id) {
+                let zh: Vec<Option<String>> = db::get_blob(conn, &ep.id, "zh")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                let mut best: Option<(f64, usize)> = None;
+                for (i, seg) in tr.segments.iter().enumerate() {
+                    let combined = match zh.get(i).and_then(|z| z.as_deref()) {
+                        Some(z) if !z.is_empty() => format!("{} {}", seg.text, z),
+                        _ => seg.text.clone(),
+                    };
+                    let sc = token_score(&combined, &search_tokens);
+                    if sc > 0.0 && best.is_none_or(|(b, _)| sc > b) {
+                        best = Some((sc, i));
+                    }
+                }
+                if let Some((sc, idx)) = best {
+                    let from = idx.saturating_sub(1);
+                    let to = (idx + 3).min(tr.segments.len());
+                    let passage = tr.segments[from..to]
+                        .iter()
+                        .enumerate()
+                        .map(|(off, seg)| {
+                            let gi = from + off;
+                            match zh.get(gi).and_then(|z| z.as_deref()) {
+                                Some(z) if !z.is_empty() => format!("{z} ({})", seg.text.trim()),
+                                _ => seg.text.trim().to_string(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: "transcript",
+                        time: Some(tr.segments[idx].start),
+                        snippet: snippet_around(&passage, &search_tokens, 340),
+                        score: sc * 1.15,
+                    });
+                }
+            }
+        }
+        if search_tokens.is_empty() && hits.len() >= limit * 2 { break; }
+    }
+
+    // Broad/sparse fallback: when fewer than 3 keyword matches appear, include recent summaries/quotes/deep-reads
+    // so macroscopic questions still produce a grounded cross-podcast synthesis.
+    if hits.len() < 3 && !force_overview {
+        let mut seen: std::collections::HashSet<(String, &'static str)> = hits.iter().map(|h| (h.episode.id.clone(), h.source)).collect();
+        for ep in eps.iter().take(30) {
+            if hits.len() >= limit { break; }
+            let show_title = shows.get(&ep.show_id).cloned().or_else(|| ep.show_title.clone()).unwrap_or_default();
+            for (blob_kind, label, score) in [("summary", "summary", 0.5), ("deep-read", "deep", 0.45), ("article", "deep", 0.45)] {
+                if seen.contains(&(ep.id.clone(), label)) { continue; }
+                if let Some(raw) = db::get_blob(conn, &ep.id, blob_kind)? {
+                    let plain = tags.replace_all(&raw, " ").to_string();
+                    if plain.trim().is_empty() { continue; }
+                    seen.insert((ep.id.clone(), label));
+                    hits.push(LibraryHit {
+                        episode: ep.clone(),
+                        show_title: show_title.clone(),
+                        source: label,
+                        time: None,
+                        snippet: snippet_around(&plain, &[], 320),
+                        score,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.episode.published.unwrap_or(0).cmp(&a.episode.published.unwrap_or(0)))
+    });
+    let mut per_ep: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::new();
+    for h in hits {
+        let count = per_ep.entry(h.episode.id.clone()).or_insert(0);
+        if *count >= 2 { continue; }
+        *count += 1;
+        out.push(h);
+        if out.len() >= limit { break; }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 fn recent_episodes(state: State<'_, AppState>) -> Res<Vec<Episode>> { db::recent_episodes(&state.db.lock().unwrap(), 60).map_err(e) }
 
@@ -329,6 +852,16 @@ fn set_progress(state: State<'_, AppState>, id: String, seconds: f64) -> Res<()>
 }
 
 #[tauri::command]
+fn set_watched(state: State<'_, AppState>, id: String, watched: Option<String>) -> Res<()> {
+    db::set_watched(&state.db.lock().unwrap(), &id, watched.as_deref()).map_err(e)
+}
+
+#[tauri::command]
+fn mark_show_watched(state: State<'_, AppState>, show_id: String) -> Res<usize> {
+    db::mark_show_watched(&state.db.lock().unwrap(), &show_id).map_err(e)
+}
+
+#[tauri::command]
 async fn search_podcasts(term: String, country: Option<String>) -> Res<Vec<feeds::SearchResult>> {
     feeds::search_podcasts(&term, country.as_deref().unwrap_or("US")).await.map_err(e)
 }
@@ -340,14 +873,36 @@ fn load_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option
     db::get_transcript(&state.db.lock().unwrap(), &episode_id).map_err(e)
 }
 
+fn preferred_ui_lang(state: &AppState, override_lang: Option<&str>) -> String {
+    if let Some(l) = override_lang.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto")) {
+        return shared::normalize_ui_lang(l);
+    }
+    let conn = state.db.lock().unwrap();
+    let raw = db::get_setting(&conn, "app")
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .and_then(|s| s["uiLang"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    shared::normalize_ui_lang(&raw)
+}
+
+fn preferred_zh_lang(ui_lang: &str) -> &'static str {
+    if shared::normalize_zh_lang(ui_lang) == Some("zh-TW") {
+        "zh-TW"
+    } else {
+        "zh-CN"
+    }
+}
+
 /// One YouTube caption track as a transcript. When the video is not in Chinese and the publisher uploaded
 /// Chinese subtitles, those become the translation (blob "zh", engine "youtube") instead of machine translation.
-async fn youtube_transcript(state: &AppState, ep: &Episode, info: &youtube::VideoInfo, track: &youtube::Track) -> anyhow::Result<Transcript> {
+async fn youtube_transcript(state: &AppState, ep: &Episode, info: &youtube::VideoInfo, track: &youtube::Track, want_zh: &str) -> anyhow::Result<Transcript> {
     let segs = transcript::resegment(transcript::clean(youtube::fetch_track(track).await?));
     let t = Transcript { episode_id: ep.id.clone(), source: if track.auto { "youtube-auto" } else { "youtube" }.into(), language: track.language.clone(), segments: segs };
     if t.segments.is_empty() { return Ok(t); }
     db::save_transcript(&state.db.lock().unwrap(), &t)?;
-    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language) {
+    if let Some(zh) = youtube::official_chinese(&info.tracks, &track.language, want_zh) {
         if let Ok(lines) = youtube::fetch_track(zh).await {
             let items = youtube::align(&t.segments, &transcript::clean(lines));
             // Mostly covered, or the tracks are timed too differently to pair up; gaps get machine translation.
@@ -381,12 +936,13 @@ async fn youtube_tracks(state: State<'_, AppState>, episode_id: String) -> Res<V
 
 /// Replaces the transcript with another YouTube caption track.
 #[tauri::command]
-async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, language: String, auto: bool) -> Res<Transcript> {
+async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, language: String, auto: bool, lang: Option<String>) -> Res<Transcript> {
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
     let vid = ep.video_id.clone().ok_or("不是视频节目")?;
     let info = youtube::video_info(&vid).await.map_err(e)?;
     let track = info.tracks.iter().find(|t| t.language == language && t.auto == auto).ok_or("没有这个语言的字幕")?.clone();
-    let t = youtube_transcript(&state, &ep, &info, &track).await.map_err(e)?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, lang.as_deref()));
+    let t = youtube_transcript(&state, &ep, &info, &track, want_zh).await.map_err(e)?;
     if t.segments.is_empty() { return Err("这条字幕是空的".into()); }
     // The listener's own choice: never replaced by the automatic pick when the episode opens again.
     db::set_blob(&state.db.lock().unwrap(), &episode_id, "track-picked", "1").map_err(e)?;
@@ -395,15 +951,16 @@ async fn use_youtube_track(state: State<'_, AppState>, episode_id: String, langu
 
 /// The publisher's own subtitles: YouTube captions, or a feed's <podcast:transcript>. None when there are none.
 #[tauri::command]
-async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn fetch_official_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, lang.as_deref()));
     let mut youtube_error = None;
     if let Some(vid) = &ep.video_id {
         let published = async {
             let info = youtube::video_info(vid).await?;
             let hint = youtube::script_hint(&info.title).or_else(|| youtube::script_hint(&ep.title));
-            if let Some(track) = youtube::choose(&info.tracks, info.original_language.as_deref(), hint) {
-                let t = youtube_transcript(&state, &ep, &info, track).await?;
+            if let Some(track) = youtube::choose(&info.tracks, info.original_language.as_deref(), hint, want_zh) {
+                let t = youtube_transcript(&state, &ep, &info, track, want_zh).await?;
                 if !t.segments.is_empty() { return Ok(Some(t)); }
             }
             Ok::<_, anyhow::Error>(None)
@@ -560,6 +1117,7 @@ const CONFIG_URL: &str = "https://subcast.qiaomu.ai/tools/config.json";
 
 fn apply_config(v: &Value) {
     youtube::set_clients(&v["youtubeClients"]);
+    curated_video::set_overrides(&v["curatedYoutube"]);
     qiaomu::set_upstream_overrides(&v["curatedUpstream"]);
 }
 
@@ -584,6 +1142,12 @@ async fn youtube_stream(app: AppHandle, state: State<'_, AppState>, video_id: St
     if cfg!(feature = "store") { return Err("这个版本只用 YouTube 官方播放器播放视频".into()); }
     asr::streams::init(&state.data);
     let mode = mode.unwrap_or_else(|| if cfg!(target_os = "ios") { "native-hls".into() } else { "mp4".into() });
+    if mode == "audio" {
+        let streams = tokio::time::timeout(std::time::Duration::from_secs(18), youtube::streams(&video_id, youtube::StreamUse::Audio)).await
+            .map_err(|_| "获取音轨超时".to_string())?.map_err(e)?;
+        let audio = streams.audio.ok_or("YouTube 没有给出这个视频的音频地址")?;
+        return Ok(VideoStream { url: hlsproxy::proxied(&audio, &streams.ua, true).await.map_err(e)?, kind: "mp4" });
+    }
     let key = format!("{video_id}|{mode}");
     let _ = app.emit("yt-stream", json!({ "videoId": video_id, "stage": "resolve", "progress": 0.0 }));
     // A direct address may require the issuing client's User-Agent or the user's in-app proxy.
@@ -684,6 +1248,34 @@ async fn full_notes(state: State<'_, AppState>, episode_id: String) -> Res<Optio
     Ok(out)
 }
 
+/// Official proofread transcript Markdown from the podcast website (e.g. nexttoken.tv), cached once per episode.
+#[tauri::command]
+async fn official_transcript_doc(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+    let (cached, ep, show_info) = {
+        let conn = state.db.lock().unwrap();
+        let cached = db::get_blob(&conn, &episode_id, "official-doc").map_err(e)?;
+        if let Some(c) = cached.filter(|s| !s.is_empty()) {
+            return Ok(Some(c));
+        }
+        let Some(ep) = db::get_episode(&conn, &episode_id).map_err(e)? else { return Ok(None); };
+        let show = db::list_shows(&conn).map_err(e)?.into_iter().find(|s| s.id == ep.show_id);
+        let st = show.as_ref().map(|s| s.title.clone()).or_else(|| ep.show_title.clone()).unwrap_or_default();
+        let fu = show.map(|s| s.feed_url).unwrap_or_default();
+        (None::<String>, ep, (st, fu))
+    };
+    let _ = cached;
+    let Some(url) = qiaomu::nexttoken_transcript_url(&show_info.0, &show_info.1, &ep.title, ep.link.as_deref()) else {
+        return Ok(None);
+    };
+    match qiaomu::fetch_nexttoken_markdown(&url).await {
+        Ok(Some(md)) => {
+            db::set_blob(&state.db.lock().unwrap(), &episode_id, "official-doc", &md).map_err(e)?;
+            Ok(Some(md))
+        }
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
 /// What SubCast keeps on disk, for the storage section of Settings.
 #[tauri::command]
 fn storage_info(state: State<'_, AppState>) -> serde_json::Value {
@@ -708,12 +1300,32 @@ fn clear_temp(state: State<'_, AppState>) -> Res<()> {
 /// Someone else's subtitles for this episode from the shared library, saved as this episode's transcript (and
 /// their Chinese as its translation). None when the library hasn't got it, or when this episode already has a
 /// local transcript and the shared copy brings no Chinese translation.
-async fn take_shared(state: &AppState, ep: &Episode) -> Option<Transcript> {
-    let mut hit = shared::lookup(&shared::keys(ep)).await?;
+async fn take_shared(state: &AppState, ep: &Episode, lang: Option<&str>) -> Option<Transcript> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(state, lang));
+    let mut hit = shared::lookup(&shared::keys(ep), want_zh).await?;
+    let is_zh = hit.language.to_ascii_lowercase().starts_with("zh")
+        || shared::detect_zh_script_segments(&hit.segments).is_some();
+    if is_zh {
+        if let Some(actual) = shared::detect_zh_script_segments(&hit.segments) {
+            if actual != want_zh {
+                return None;
+            }
+        }
+    }
     let translation = hit.translation.take().filter(|tr| {
-        tr.items.len() == hit.segments.len()
-            && tr.lang.starts_with("zh")
-            && tr.items.iter().any(|x| x.as_deref().is_some_and(|s| !s.is_empty()))
+        if tr.items.len() != hit.segments.len() {
+            return false;
+        }
+        if shared::normalize_zh_lang(&tr.lang) != Some(want_zh) {
+            return false;
+        }
+        if !tr.items.iter().any(|x| x.as_deref().is_some_and(|s| !s.is_empty())) {
+            return false;
+        }
+        match shared::detect_zh_script_items(&tr.items) {
+            Some(actual) => actual == want_zh,
+            None => true,
+        }
     });
     let has_local = db::get_transcript(&state.db.lock().unwrap(), &ep.id).ok().flatten().is_some();
     if has_local && translation.is_none() { return None; }
@@ -731,20 +1343,21 @@ async fn take_shared(state: &AppState, ep: &Episode) -> Option<Transcript> {
 
 /// Checked when an episode opens, before it is called "no subtitles", so no model is downloaded for it.
 #[tauri::command]
-async fn shared_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
+async fn shared_transcript(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Transcript>> {
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
-    Ok(take_shared(&state, &ep).await)
+    Ok(take_shared(&state, &ep, lang.as_deref()).await)
 }
 
 /// The episodes (of these ids) someone already shared subtitles for, so lists can mark and sort them.
 #[tauri::command]
-async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>) -> Res<Vec<String>> {
+async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>, lang: Option<String>) -> Res<Vec<String>> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, lang.as_deref()));
     let eps: Vec<Episode> = {
         let conn = state.db.lock().unwrap();
         episode_ids.iter().take(200).filter_map(|id| db::get_episode(&conn, id).ok().flatten()).collect()
     };
     let lists: Vec<Vec<String>> = eps.iter().map(shared::keys).collect();
-    let hits = shared::existing(&lists).await;
+    let hits = shared::existing(&lists, want_zh).await;
     Ok(eps.into_iter().zip(hits).filter(|(_, h)| *h).map(|(ep, _)| ep.id).collect())
 }
 
@@ -754,7 +1367,7 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
     // Someone else may have shared this episode's subtitles; a hit skips the download + ASR pass
     // entirely (and works even without a local model).
     let share_keys = shared::keys(&ep);
-    if let Some(t) = take_shared(&state, &ep).await {
+    if let Some(t) = take_shared(&state, &ep, None).await {
         asr_emit(&app, &episode_id, "done", 1.0, None, None);
         return Ok(t);
     }
@@ -796,7 +1409,27 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
                 .and_then(|s| s["useShowNotes"].as_bool()).unwrap_or(true)
         };
         let meta = if use_notes {
-            asr_context::Meta { title: ep.title.clone(), show: ep.show_title.clone().unwrap_or_default(), description: ep.notes.clone().unwrap_or_default(), chapters: vec![] }
+            let (show_row, cached_full) = {
+                let conn = state.db.lock().unwrap();
+                let show_row = db::list_shows(&conn).ok().and_then(|list| list.into_iter().find(|s| s.id == ep.show_id));
+                let cached_full = db::get_blob(&conn, &ep.id, "notes-full").ok().flatten().filter(|s| !s.is_empty());
+                (show_row, cached_full)
+            };
+            let ep_notes = match cached_full {
+                Some(n) => n,
+                None if ep.notes.as_deref().map(|s| s.chars().count()).unwrap_or(0) < 800 => {
+                    full_notes(state.clone(), ep.id.clone()).await.ok().flatten().or_else(|| ep.notes.clone()).unwrap_or_default()
+                }
+                None => ep.notes.clone().unwrap_or_default(),
+            };
+            let show_title = show_row.as_ref().map(|s| s.title.clone()).or_else(|| ep.show_title.clone()).unwrap_or_default();
+            let mut desc_parts = vec![ep_notes];
+            if let Some(sr) = &show_row {
+                if let Some(a) = sr.author.as_deref().filter(|x| !x.trim().is_empty()) { desc_parts.push(a.trim().to_string()); }
+                if let Some(d) = sr.description.as_deref().filter(|x| !x.trim().is_empty()) { desc_parts.push(d.trim().chars().take(400).collect()); }
+            }
+            let description = desc_parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n");
+            asr_context::Meta { title: ep.title.clone(), show: show_title, description, chapters: vec![] }
         } else { asr_context::Meta::default() };
         let hotwords: Vec<String> = if use_notes { db::get_blob(&state.db.lock().unwrap(), &ep.id, "ctx").ok().flatten()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -846,11 +1479,12 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
         };
         if share_on {
             let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+            let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, None));
             let translation = {
                 let conn = state.db.lock().unwrap();
-                let items: Vec<Option<String>> = t.segments.iter().map(|s| db::tr_get(&conn, &short_hash(&format!("zh-CN|{}", s.text), 24)).ok().flatten()).collect();
+                let items: Vec<Option<String>> = t.segments.iter().map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten()).collect();
                 let filled = items.iter().filter(|i| i.is_some()).count();
-                (filled * 5 >= items.len() * 3).then(|| ("zh-CN".to_string(), items))
+                (filled * 5 >= items.len() * 3).then(|| (want_zh.to_string(), items))
             };
             let meta = shared::UploadMeta {
                 title: ep.title.clone(),
@@ -883,7 +1517,8 @@ const DEFAULT_SHARE_TRANSCRIPTS: bool = !cfg!(feature = "store");
 /// bilingual subtitles at once. Only transcripts the shared library takes (speech recognition, ours or shared)
 /// and only with the "shareTranscripts" setting on. `engine`: llm | google. Returns the server's action.
 #[tauri::command]
-async fn share_translation(state: State<'_, AppState>, episode_id: String, engine: String, model: String) -> Res<String> {
+async fn share_translation(state: State<'_, AppState>, episode_id: String, engine: String, model: String, lang: Option<String>) -> Res<String> {
+    let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, lang.as_deref()));
     let (ep, t, items, made_by, share_on, install) = {
         let conn = state.db.lock().unwrap();
         let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("节目不存在")?;
@@ -907,29 +1542,40 @@ async fn share_translation(state: State<'_, AppState>, episode_id: String, engin
     if filled * 10 < items.len() * 9 { return Ok("skipped".into()); }
     let keys = shared::keys(&ep);
     if keys.is_empty() { return Ok("skipped".into()); }
+    let tr_lang = shared::detect_zh_script_items(&items).unwrap_or(want_zh).to_string();
     let meta = shared::UploadMeta {
         title: ep.title.clone(), show: ep.show_title.clone().unwrap_or_default(),
         duration: ep.duration.unwrap_or(0.0).max(t.segments.last().map(|s| s.end).unwrap_or(0.0)).max(1.0),
         source, model: asr_model, language: t.language.clone(), install,
-        translation: Some(("zh-CN".to_string(), items)),
+        translation: Some((tr_lang, items)),
     };
     shared::upload_with(&keys, meta, &t.segments, &engine, &model).await.map_err(e)
 }
 
 /// A 导读 someone shared for this episode; kept as this episode's own (blob "summary") when found.
 #[tauri::command]
-async fn shared_guide(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
+async fn shared_guide(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<String>> {
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
-    let Some(text) = shared::lookup_guide(&shared::keys(&ep)).await else { return Ok(None) };
+    let Some(text) = shared::lookup_guide(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        if let Some(actual) = shared::detect_zh_script(&text) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
     let conn = state.db.lock().unwrap();
     let _ = db::set_blob(&conn, &episode_id, "summary", &text);
     let _ = db::set_blob(&conn, &episode_id, "summary-from", "shared");
+    let _ = db::set_blob(&conn, &episode_id, "summary-lang", &ui_lang);
     Ok(Some(text))
 }
 
 /// Shares a 导读 made here, when 「匿名分享」 is on.
 #[tauri::command]
-async fn share_guide(state: State<'_, AppState>, episode_id: String, text: String, model: String) -> Res<String> {
+async fn share_guide(state: State<'_, AppState>, episode_id: String, text: String, model: String, lang: Option<String>) -> Res<String> {
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
     let (ep, on, install) = {
         let conn = state.db.lock().unwrap();
         let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("节目不存在")?;
@@ -940,7 +1586,8 @@ async fn share_guide(state: State<'_, AppState>, episode_id: String, text: Strin
     };
     let keys = shared::keys(&ep);
     if !on || keys.is_empty() { return Ok("skipped".into()); }
-    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &model, &text, install).await.map_err(e)
+    let upload_lang = shared::detect_zh_script(&text).map(str::to_string).unwrap_or(ui_lang);
+    shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &upload_lang, &model, &text, install).await.map_err(e)
 }
 
 pub(crate) fn install_id(conn: &Connection) -> String {
@@ -988,22 +1635,56 @@ fn get_settings(state: State<'_, AppState>) -> Res<Value> {
 #[tauri::command]
 fn set_settings(state: State<'_, AppState>, settings: Value) -> Res<()> {
     net::set_proxy(settings["proxy"].as_str().unwrap_or("")).map_err(e)?;
-    db::set_setting(&state.db.lock().unwrap(), "app", &settings.to_string()).map_err(e)
+    let conn = state.db.lock().unwrap();
+    let prev: Value = db::get_setting(&conn, "app")
+        .map_err(e)?
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or(Value::Null);
+    if sync::extract_ai_settings(&prev) != sync::extract_ai_settings(&settings) {
+        let _ = db::set_setting(&conn, "sync.ai_updated_at", &now_ms().to_string());
+    }
+    db::set_setting(&conn, "app", &settings.to_string()).map_err(e)
 }
 
 #[tauri::command]
-fn set_api_key(provider: String, key: String) -> Res<()> { llm::set_key(&provider, key.trim()).map_err(e) }
+fn set_api_key(state: State<'_, AppState>, provider: String, key: String) -> Res<()> {
+    let trimmed = key.trim();
+    llm::set_key(&provider, trimmed).map_err(e)?;
+    if sync::is_synced_key_account(&provider) {
+        let now = now_ms();
+        let conn = state.db.lock().unwrap();
+        let _ = db::upsert_sync_key(&conn, &provider, trimmed.is_empty().then_some(now), now);
+    }
+    Ok(())
+}
 
 #[tauri::command]
 fn has_api_key(provider: String) -> bool { llm::get_key(&provider).is_some_and(|k| !k.is_empty()) }
 
 #[tauri::command]
-async fn llm_chat(app: AppHandle, state: State<'_, AppState>, request_id: String, provider: llm::Provider, system: String, messages: Vec<llm::Message>, max_tokens: Option<u32>, json_mode: Option<bool>) -> Res<String> {
+async fn llm_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    provider: llm::Provider,
+    system: String,
+    messages: Vec<llm::Message>,
+    max_tokens: Option<u32>,
+    json_mode: Option<bool>,
+    thinking_mode: Option<String>,
+) -> Res<String> {
     let cancel = state.job(&request_id);
     let rid = request_id.clone();
-    let r = llm::chat(&provider, &system, &messages, max_tokens.unwrap_or(8000), json_mode.unwrap_or(false), &cancel, |d| {
-        let _ = app.emit("llm", json!({"requestId": rid, "delta": d}));
-    }).await;
+    let r = llm::chat_with_thinking(
+        &provider,
+        &system,
+        &messages,
+        max_tokens.unwrap_or(32_768),
+        json_mode.unwrap_or(false),
+        thinking_mode.as_deref().unwrap_or("off"),
+        &cancel,
+        |d| { let _ = app.emit("llm", json!({"requestId": rid, "delta": d})); },
+    ).await;
     state.done(&request_id);
     r.map_err(e)
 }
@@ -1045,6 +1726,26 @@ async fn sync_webdav_test(url: String, path: String, username: String, password:
 #[tauri::command]
 async fn sync_run(app: AppHandle, state: State<'_, AppState>, target: Option<String>) -> Res<sync::SyncReport> {
     sync::sync_run(Some(&app), &state, target.as_deref()).await.map_err(e)
+}
+
+#[tauri::command]
+fn sync_cloud_info(cloud_url: Option<String>) -> Res<Option<sync::CloudPairingInfo>> {
+    sync::cloud_pairing_info(cloud_url.as_deref().unwrap_or("")).map_err(e)
+}
+
+#[tauri::command]
+fn sync_cloud_create(cloud_url: Option<String>) -> Res<sync::CloudPairingInfo> {
+    sync::cloud_create_space(cloud_url.as_deref().unwrap_or("")).map_err(e)
+}
+
+#[tauri::command]
+fn sync_cloud_join(input: String, cloud_url: Option<String>) -> Res<sync::CloudPairingInfo> {
+    sync::cloud_join_space(&input, cloud_url.as_deref().unwrap_or("")).map_err(e)
+}
+
+#[tauri::command]
+async fn sync_cloud_leave(delete_remote: Option<bool>, cloud_url: Option<String>) -> Res<()> {
+    sync::cloud_leave_space(delete_remote.unwrap_or(false), cloud_url.as_deref().unwrap_or("")).await.map_err(e)
 }
 
 /// Machine translation (Google, free) with a persistent cache; used for titles, show notes, and subtitles
@@ -1092,13 +1793,14 @@ pub fn run() {
                 let _ = net::set_proxy(s["proxy"].as_str().unwrap_or(""));
             }
             llm::init_store(&data);
+            curated_video::init_cache_dir(app.path().app_cache_dir().unwrap_or_else(|_| data.clone()));
             // Release builds serve the interface over http://localhost (YouTube's embedded player refuses pages
             // from tauri:// or http://tauri.localhost: no valid origin), bound before the window opens and kept
             // alive across suspension (see uiserver.rs). No hot updates on phones.
             #[cfg(not(debug_assertions))]
             uiserver::start(app.handle(), std::sync::Arc::new(std::sync::RwLock::new(None)));
             if let Some(v) = db::get_setting(&conn, "remote-config")?.and_then(|r| serde_json::from_str::<Value>(&r).ok()) { apply_config(&v); }
-            app.manage(AppState { db: Mutex::new(conn), data, jobs: Mutex::new(HashMap::new()) });
+            app.manage(AppState { db: Mutex::new(conn), data, jobs: Mutex::new(HashMap::new()), pending_urls: Mutex::new(Vec::new()) });
             #[cfg(debug_assertions)]
             let url = tauri::WebviewUrl::App("index.html".into());
             #[cfg(not(debug_assertions))]
@@ -1109,17 +1811,32 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            add_subscription, refresh_show, refresh_all, list_shows, mark_show_seen, list_episodes, recent_episodes, get_episode, remove_show,
-            set_progress, search_podcasts, search_show, load_transcript, fetch_official_transcript, transcribe, cancel_job,
+            add_subscription, youtube_channel_feed, refresh_show, refresh_all, list_shows, mark_show_seen, list_episodes, recent_episodes, get_episode, remove_show,
+            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, search_library, library_stats, load_transcript, fetch_official_transcript, official_transcript_doc, transcribe, cancel_job,
             get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, log_listen, listening_stats, export_opml, share_translation, ui_ready, refresh_config, youtube_stream, audio_stream, prepare_youtube, youtube_tracks, use_youtube_track, qiaomu_detail, preview_show, list_models, tts_speak, tts_synthesize, clear_tts_cache, cached_show, save_image,
             download_episode, list_downloads, delete_download, clear_downloads, storage_info, clear_temp, full_notes,
-            sync_status, sync_icloud_pick_folder, sync_icloud_clear_folder, sync_webdav_test, sync_run
+            sync_status, sync_icloud_pick_folder, sync_icloud_clear_folder, sync_webdav_test, sync_run,
+            sync_cloud_info, sync_cloud_create, sync_cloud_join, sync_cloud_leave,
+            take_pending_urls
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, _event| {
-            #[cfg(not(debug_assertions))]
-            if let tauri::RunEvent::Resumed = _event { std::thread::spawn(uiserver::resumed); }
+        .run(|app, event| {
+            match event {
+                tauri::RunEvent::Resumed => {
+                    #[cfg(not(debug_assertions))]
+                    std::thread::spawn(uiserver::resumed);
+                    let _ = app.emit("app-resumed", ());
+                }
+                tauri::RunEvent::Opened { urls } => {
+                    let list: Vec<String> = urls.into_iter().map(|u| u.to_string()).collect();
+                    if !list.is_empty() {
+                        app.state::<AppState>().pending_urls.lock().unwrap().extend(list.iter().cloned());
+                        let _ = app.emit("app-open-url", list);
+                    }
+                }
+                _ => {}
+            }
         });
 }
 
@@ -1242,7 +1959,7 @@ mod live {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         for (id, source) in ids {
             let Some(ep) = db::get_episode(&conn, &id).unwrap() else { continue };
-            let hit = shared::lookup(&shared::keys(&ep)).await;
+            let hit = shared::lookup(&shared::keys(&ep), "zh-CN").await;
             println!("{source:>14} {:<40} shared: {}", ep.title.chars().take(40).collect::<String>(),
                 hit.map(|h| format!("{} lines, zh {}", h.segments.len(), h.translation.map(|t| t.items.len()).unwrap_or(0))).unwrap_or("none".into()));
         }
@@ -1269,12 +1986,12 @@ mod live {
         let extra = std::env::var("YT_IDS").unwrap_or_default();
         for id in ["tBMlXQIrYK4", "1NHPDzpfR6Y", "2hJkprFnzhY"].into_iter().chain(extra.split_whitespace()) {
             let info = youtube::video_info(id).await.unwrap();
-            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)) else { println!("{id}: no captions"); continue };
-            let zh = youtube::official_chinese(&info.tracks, &t.language).map(|z| z.language.clone());
+            let Some(t) = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN") else { println!("{id}: no captions"); continue };
+            let zh = youtube::official_chinese(&info.tracks, &t.language, "zh-CN").map(|z| z.language.clone());
             let langs: Vec<String> = info.tracks.iter().map(|t| format!("{}{}", t.language, if t.auto { "*" } else { "" })).collect();
             println!("{id} {} → {} official_zh={zh:?} tracks={langs:?}", info.title, t.language);
             if id == "tBMlXQIrYK4" { assert!(t.language.starts_with("zh")); }
-            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language) {
+            if let Some(z) = youtube::official_chinese(&info.tracks, &t.language, "zh-CN") {
                 let orig = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
                 let items = youtube::align(&orig, &transcript::clean(youtube::fetch_track(z).await.unwrap()));
                 println!("  coverage {}/{}; {:?} / {:?}", items.iter().filter(|x| x.is_some()).count(), items.len(), orig[3].text, items[3]);
@@ -1285,7 +2002,7 @@ mod live {
     #[ignore]
     async fn captions() {
         let info = youtube::video_info("dQw4w9WgXcQ").await.unwrap();
-        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title)).unwrap();
+        let t = youtube::choose(&info.tracks, info.original_language.as_deref(), youtube::script_hint(&info.title), "zh-CN").unwrap();
         let segs = transcript::resegment(transcript::clean(youtube::fetch_track(t).await.unwrap()));
         println!("{} lang={} auto={} {} blocks; {:?}", info.title, t.language, t.auto, segs.len(), &segs[..2]);
         assert!(segs.len() > 5);
@@ -1302,5 +2019,42 @@ mod live {
         let samples = asr::decode_16k_mono(&dest).unwrap();
         println!("decoded {:.1} s", samples.len() as f64 / 16000.0);
         assert!(samples.len() > 16000 * 60);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn search_library_finds_cross_show_passages() {
+        let mut conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        let show_a = Show { id: "s1".into(), kind: "podcast".into(), title: "Show One".into(), feed_url: "https://a.example/rss".into(), ..Default::default() };
+        let show_b = Show { id: "s2".into(), kind: "podcast".into(), title: "Show Two".into(), feed_url: "https://b.example/rss".into(), ..Default::default() };
+        let ep_a = Episode { id: "e1".into(), show_id: "s1".into(), guid: "g1".into(), title: "Agents Episode".into(), has_transcript: true, ..Default::default() };
+        let ep_b = Episode { id: "e2".into(), show_id: "s2".into(), guid: "g2".into(), title: "Scaling Laws".into(), ..Default::default() };
+        db::upsert_show(&conn, &show_a).unwrap();
+        db::upsert_show(&conn, &show_b).unwrap();
+        db::upsert_episodes(&mut conn, &[ep_a.clone(), ep_b.clone()]).unwrap();
+        db::save_transcript(&conn, &Transcript {
+            episode_id: "e1".into(), source: "cloud".into(), language: "en".into(),
+            segments: vec![Segment { start: 95.0, end: 102.0, text: "Personal agent workflows need memory and tools".into() }],
+        }).unwrap();
+        db::set_blob(&conn, "e2", "summary", "Agent monetization works best with outcomes pricing.").unwrap();
+        db::set_blob(&conn, "e2", "ai-quotes", r#"[{"start":42,"zh":"按结果定价是 Agent 商业化的核心拐点。","orig":""}]"#).unwrap();
+
+        let stats = library_stats_inner(&conn).unwrap();
+        assert_eq!(stats.indexed_episodes, 2);
+        assert_eq!(stats.indexed_shows, 2);
+
+        let hits = search_library_inner(&conn, "Agent", 10, None, None, None, None).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().any(|h| h.episode.id == "e1" && h.time == Some(95.0)));
+        assert!(hits.iter().any(|h| h.episode.id == "e2" && h.source == "summary"));
+        assert!(hits.iter().any(|h| h.episode.id == "e2" && h.source == "quote"));
+
+        let s1_only = search_library_inner(&conn, "Agent", 10, Some(&["s1".to_string()]), None, None, None).unwrap();
+        assert_eq!(s1_only.len(), 1);
+        assert_eq!(s1_only[0].episode.id, "e1");
     }
 }

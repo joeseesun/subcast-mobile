@@ -90,15 +90,26 @@ fn builtin_upstream(id: &str) -> Option<&'static str> {
         "35huan" => "https://www.xiaoyuzhoufm.com/podcast/5e280fab418a84a0461faa3c",
         "zhixing" => "https://www.xiaoyuzhoufm.com/podcast/6013f9f58e2f7ee375cf4216",
         "mianji" => "https://www.xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f",
+        "nexttoken" => "https://www.xiaoyuzhoufm.com/podcast/6a9956fafbb9512fc83ddbb5",
+        "bannatie" => "https://www.xiaoyuzhoufm.com/podcast/62382c1103bea1ebfffa1c00",
+        "latentspace" => "https://podcast.latent.space/feed.xml",
         _ => return None,
     })
+}
+
+fn upstream_disabled(id: &str) -> bool {
+    UPSTREAM_OVERRIDES
+        .read()
+        .unwrap()
+        .get(id)
+        .is_some_and(|o| o.is_empty() || o.eq_ignore_ascii_case("none"))
 }
 
 fn upstream_for(id: &str) -> Option<String> {
     if let Some(o) = UPSTREAM_OVERRIDES.read().unwrap().get(id) {
         return (!o.is_empty() && !o.eq_ignore_ascii_case("none")).then(|| o.clone());
     }
-    builtin_upstream(id).map(String::from)
+    builtin_upstream(id).or_else(|| original_feed(id)).map(String::from)
 }
 
 /// Static sites that also have a live mirror on `rss.qiaomu.ai` (which may finish its AI rewrite earlier).
@@ -116,6 +127,16 @@ fn rss_mirror_id(id: &str) -> Option<&'static str> {
         "mianji" => "mianji",
         _ => return None,
     })
+}
+
+/// Maps direct upstream RSS/Xiaoyuzhou URLs back to their curated source id so direct subscriptions also get YouTube video matching.
+pub fn source_id_for_upstream(url: &str) -> Option<&'static str> {
+    if url.contains("626b46ea9cbbf0451cf5a962") { return Some("zhangxiaojun"); }
+    if url.contains("648b0b641c48983391a63f98") { return Some("42zhangjing"); }
+    if url.contains("60502e253c92d4f62c2a9577") { return Some("crossing"); }
+    if url.contains("6013f9f58e2f7ee375cf4216") { return Some("zhixing"); }
+    if url.contains("6388760f22567e8ea6ad070f") { return Some("mianji"); }
+    None
 }
 
 static EP_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
@@ -339,6 +360,7 @@ pub struct Channel {
     pub show: Show,
     pub episodes: Vec<Episode>,
     pub zh_titles: Vec<(String, String)>,
+    pub videos_checked: bool,
     pub rss_rewrites: Vec<(String, String)>,
 }
 
@@ -407,7 +429,13 @@ pub async fn channel(id: &str) -> Result<Channel> {
         })
     }).collect();
     let rss_rewrites = merge_upstream(&show_id, &mut episodes, upstream_eps, &rss_hints, &mut zh_titles);
-    Ok(Channel { show, episodes, zh_titles, rss_rewrites })
+    let videos_checked = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::curated_video::fill(id, &show.title, &mut episodes),
+    )
+    .await
+    .unwrap_or(false);
+    Ok(Channel { show, episodes, zh_titles, videos_checked, rss_rewrites })
 }
 
 #[derive(Serialize, Default)]
@@ -539,8 +567,32 @@ async fn youtube_videos(channel_id: &str) -> Vec<YtVideo> {
 }
 
 /// The episode number both the audio feed ("#010 …") and the video title ("EP010 …") carry.
-fn episode_num(title: &str) -> Option<u32> {
+pub(crate) fn episode_num(title: &str) -> Option<u32> {
     Regex::new(r"(?i)(?:\bEP\s*0*|#\s*0*)(\d{1,4})\b").unwrap().captures(title)?.get(1)?.as_str().parse().ok()
+}
+
+/// Official proofread Markdown transcript URL for Next Token (词元之外), e.g. `#012 ...` -> `https://nexttoken.tv/weekly/012/transcript.md`.
+pub fn nexttoken_transcript_url(show_title: &str, feed_url: &str, ep_title: &str, ep_link: Option<&str>) -> Option<String> {
+    let is_nexttoken = feed_url.to_lowercase().contains("nexttoken")
+        || show_title.contains("词元之外")
+        || show_title.to_lowercase().contains("next token")
+        || ep_link.is_some_and(|l| l.contains("nexttoken.tv"));
+    if !is_nexttoken { return None; }
+    let link_num = ep_link
+        .and_then(|l| Regex::new(r"/weekly/0*(\d{1,4})\b").unwrap().captures(l))
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok());
+    let num = episode_num(ep_title).or(link_num)?;
+    Some(format!("https://nexttoken.tv/weekly/{num:03}/transcript.md"))
+}
+
+pub async fn fetch_nexttoken_markdown(url: &str) -> anyhow::Result<Option<String>> {
+    let res = crate::net::client().get(url).send().await?;
+    if !res.status().is_success() { return Ok(None); }
+    let text = res.text().await?;
+    let clean = text.trim_start_matches('\u{feff}').trim();
+    if clean.chars().count() < 200 { return Ok(None); }
+    Ok(Some(clean.to_string()))
 }
 
 /// The show's own feed for each Podscribe source (search by name finds the wrong show for some).
@@ -581,6 +633,28 @@ pub(crate) fn find_audio<'a>(pool: &'a [Borrowable], title: &str, published: Opt
         if let [only] = within(12)[..] { return Some(only); }
     }
     best(pool.iter().collect()).filter(|(s, _)| *s >= 0.8).map(|(_, b)| b)
+}
+
+async fn fetch_feed_borrow_and_eps(feed: &str) -> (Vec<Borrowable>, Vec<Episode>) {
+    let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(12), net::get_text(feed)).await else {
+        return (vec![], vec![]);
+    };
+    let Ok((_, eps)) = crate::feeds::parse_feed_limit(&xml, feed, usize::MAX) else {
+        return (vec![], vec![]);
+    };
+    let borrow = eps
+        .iter()
+        .filter_map(|e| {
+            Some(Borrowable {
+                audio: e.audio_url.clone()?,
+                title: e.title.clone(),
+                published: e.published,
+                duration: e.duration,
+            })
+        })
+        .collect();
+    let recent = eps.into_iter().take(crate::feeds::MAX_EPISODES).collect();
+    (borrow, recent)
 }
 
 /// Podscribe episodes have transcripts but no audio: borrow it from the show's own feed, its whole archive included.
@@ -626,6 +700,9 @@ const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// `known`: GUIDs already stored with audio or a video. When every entry is one of them, the slow lookups are skipped.
 pub async fn rss_channel(id: &str, known: &std::collections::HashSet<String>) -> Result<Channel> {
     let podscribe = id.starts_with("podscribe-");
+    let configured_upstream = if upstream_disabled(id) { None } else { upstream_for(id) };
+    let orig_feed = original_feed(id);
+    let same_podscribe_feed = podscribe && orig_feed.is_some() && configured_upstream.as_deref() == orig_feed;
     // The channel list and the entry pages (Cloudflare, fast) run at once. The slow lookups (the publisher's feed for
     // podscribe audio, the YouTube uploads) run only for entries not seen before, and only for so long: before, every
     // refresh waited for a 2–7 MB feed, or 20 s for YouTube where it is blocked.
@@ -646,7 +723,25 @@ pub async fn rss_channel(id: &str, known: &std::collections::HashSet<String>) ->
         }
         Ok::<_, anyhow::Error>(entries)
     };
-    let (meta, entries) = tokio::join!(meta_f, pages_f);
+    let ((meta, entries), same_feed_data, extra_upstream) = tokio::join!(
+        async { tokio::join!(meta_f, pages_f) },
+        async {
+            if same_podscribe_feed {
+                fetch_feed_borrow_and_eps(orig_feed.unwrap()).await
+            } else {
+                (vec![], vec![])
+            }
+        },
+        async {
+            if same_podscribe_feed {
+                vec![]
+            } else if let Some(u) = &configured_upstream {
+                fetch_upstream_episodes(u).await
+            } else {
+                vec![]
+            }
+        }
+    );
     let (meta, entries) = (meta?, entries?);
     let name = meta["name"].as_str().unwrap_or(id).replace(" · 文稿", "");
     if entries.is_empty() { return Err(anyhow!("这个频道还没有节目")); }
@@ -655,14 +750,19 @@ pub async fn rss_channel(id: &str, known: &std::collections::HashSet<String>) ->
     let mut newest: Vec<&serde_json::Value> = entries.iter().collect();
     newest.sort_by_key(|e| std::cmp::Reverse(e["publishedTs"].as_i64().unwrap_or(0)));
     let fresh: Vec<_> = newest.into_iter().take(5).filter(|e| e["id"].as_str().is_some_and(|g| !known.contains(g))).collect();
-    let needs_audio = podscribe && fresh.iter().any(|e| e["audio"]["url"].as_str().is_none());
+    let needs_audio = !same_podscribe_feed && podscribe && fresh.iter().any(|e| e["audio"]["url"].as_str().is_none());
     let needs_video = youtube_channel(id).is_some() && !fresh.is_empty();
     let borrow_f = async { if needs_audio { borrowable(id, if original_feed(id).is_some() { "" } else { &name }).await } else { vec![] } };
     let yt_f = async { match youtube_channel(id).filter(|_| needs_video) { Some(ch) => youtube_videos(ch).await, None => vec![] } };
-    let (borrowed, yt) = tokio::join!(
+    let (borrowed_extra, yt) = tokio::join!(
         async { tokio::time::timeout(LOOKUP_WAIT, borrow_f).await.unwrap_or_default() },
         async { tokio::time::timeout(LOOKUP_WAIT, yt_f).await.unwrap_or_default() },
     );
+    let (borrowed, upstream_eps) = if same_podscribe_feed {
+        same_feed_data
+    } else {
+        (borrowed_extra, extra_upstream)
+    };
     let feed = rss_feed_url(id);
     let show_id = short_hash(&feed, 16);
     let mut zh_titles = vec![];
@@ -699,7 +799,11 @@ pub async fn rss_channel(id: &str, known: &std::collections::HashSet<String>) ->
             ..Default::default()
         })
     }).collect();
-    let episodes = dedupe_episodes(episodes);
+    let mut episodes = dedupe_episodes(episodes);
+    if !upstream_eps.is_empty() {
+        merge_upstream(&show_id, &mut episodes, upstream_eps, &[], &mut zh_titles);
+        episodes.truncate(crate::feeds::MAX_EPISODES);
+    }
     let show = Show {
         id: show_id,
         kind: "qiaomu".into(),
@@ -712,7 +816,13 @@ pub async fn rss_channel(id: &str, known: &std::collections::HashSet<String>) ->
         updated_at: now_ms(),
         unplayed: 0,
     };
-    Ok(Channel { show, episodes, zh_titles, rss_rewrites: vec![] })
+    let videos_checked = tokio::time::timeout(
+        Duration::from_secs(12),
+        crate::curated_video::fill(id, &show.title, &mut episodes),
+    )
+    .await
+    .unwrap_or(false);
+    Ok(Channel { show, episodes, zh_titles, videos_checked, rss_rewrites: vec![] })
 }
 
 /// The 乔木改写 for an rss.qiaomu.ai entry, as HTML.
@@ -817,6 +927,19 @@ mod tests {
         assert_eq!(episode_num("Weekly #001 大模型进入“斩杀线”大战"), Some(1));
         assert_eq!(episode_num("#3 没有前导零"), Some(3));
         assert_eq!(episode_num("没有编号的一期节目 2024"), None);
+    }
+
+    #[test]
+    fn nexttoken_transcript_url_matching() {
+        assert_eq!(
+            nexttoken_transcript_url("Next Token｜词元之外", "https://rss.qiaomu.ai/sources/nexttoken", "#012 黎曼猜想与文明升维", None).as_deref(),
+            Some("https://nexttoken.tv/weekly/012/transcript.md")
+        );
+        assert_eq!(
+            nexttoken_transcript_url("词元之外", "", "没有编号", Some("https://nexttoken.tv/weekly/008")).as_deref(),
+            Some("https://nexttoken.tv/weekly/008/transcript.md")
+        );
+        assert_eq!(nexttoken_transcript_url("张小珺", "https://rss.qiaomu.ai/sources/zhangxiaojun", "#012 测试", None), None);
     }
 
     #[test]

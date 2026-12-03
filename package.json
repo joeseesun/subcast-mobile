@@ -2,7 +2,7 @@
   "name": "subcast-mobile",
   "private": true,
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,12 +11,15 @@
     "tauri": "tauri",
     "i18n": "node scripts/i18n.mjs",
     "ios": "tauri ios dev",
-    "android": "tauri android dev"
+    "android": "tauri android dev",
+    "test:playback": "node --test scripts/playback-mode.test.mjs && node scripts/playback-mode.browser.mjs",
+    "test:settings-scroll": "node scripts/settings-scroll.browser.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "hls.js": "^1.5.20",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.460.0",
     "qrcode-generator": "^1.4.4",
     "react": "^19.1.0",
@@ -28,6 +31,7 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
+    "playwright-core": "1.65.1",
     "typescript": "~6.0.3",
     "vite": "^8.0.16"
   }

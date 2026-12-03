@@ -17,6 +17,10 @@ struct PodcastVideoLayout: Decodable, Equatable {
   let original: String?
   let font: String
   let scale: Double
+  let origScale: Double?
+  let lift: Double?
+  let origFirst: Bool?
+  let showCaptions: Bool?
   let boxed: Bool
 }
 
@@ -35,12 +39,15 @@ final class PodcastVideoSurface: NSObject, AVPlayerViewControllerDelegate {
   private var canShowPicture = false
   private var transitioningFullscreen = false
   private var pictureInPicture = false
+  private weak var detachedPlayer: AVPlayer?
+  private var lifecycleObservers = [NSObjectProtocol]()
   /// Full screen reads its subtitles from this timeline on the player's own clock: the WebView behind a
   /// full-screen presentation leaves the window and stops measuring its overlay.
   private var cues = [PodcastCue]()
   private var cueObserver: Any?
   private weak var cuePlayer: AVPlayer?
   var didReturnInline: (() -> Void)?
+  var didDetachForBackground: (() -> Void)?
 
   var isFullscreen: Bool {
     guard let fullscreen, !transitioningFullscreen, !fullscreen.isBeingDismissed else { return false }
@@ -54,6 +61,25 @@ final class PodcastVideoSurface: NSObject, AVPlayerViewControllerDelegate {
     clippingView.accessibilityElementsHidden = true
     clippingView.isHidden = true
     clippingView.addSubview(picture)
+    let center = NotificationCenter.default
+    lifecycleObservers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self, !self.isFullscreen, !self.pictureInPicture, let current = self.picture.playerLayer.player else { return }
+      // Detach AVPlayerLayer in the background so iOS lets audio continue when the screen locks.
+      self.detachedPlayer = current
+      self.picture.playerLayer.player = nil
+      self.didDetachForBackground?()
+    })
+    lifecycleObservers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self, let saved = self.detachedPlayer else { return }
+      self.detachedPlayer = nil
+      if self.picture.playerLayer.player == nil {
+        self.picture.playerLayer.player = saved
+      }
+    })
+  }
+
+  deinit {
+    lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
   }
 
   func attach(_ player: AVPlayer, webView: WKWebView, host: UIView) {
@@ -77,6 +103,7 @@ final class PodcastVideoSurface: NSObject, AVPlayerViewControllerDelegate {
     pictureStatus = nil
     fullscreenBounds = nil
     picture.playerLayer.player = nil
+    detachedPlayer = nil
     canShowPicture = false
     layout = nil
     clippingView.isHidden = true
@@ -361,25 +388,32 @@ private final class CaptionOverlay: UIView {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    guard let style, bounds.height >= 85 else { backing.isHidden = true; return }
-    let labels = [translation, original].filter { !($0.text ?? "").isEmpty }
+    guard let style, bounds.height >= 85, style.showCaptions ?? true else { backing.isHidden = true; return }
+    let origFirst = style.origFirst ?? false
+    let candidates = origFirst ? [original, translation] : [translation, original]
+    let labels = candidates.filter { !($0.text ?? "").isEmpty }
     backing.isHidden = labels.isEmpty
     guard !labels.isEmpty else { return }
-    let scale = CGFloat(min(1.65, max(0.75, style.scale)))
+    let zhScale = CGFloat(min(2.0, max(0.7, style.scale)))
+    let origScaleVal = CGFloat(min(2.0, max(0.7, style.origScale ?? style.scale)))
     let referenceHeight = isFullscreen && !videoFrame.isEmpty ? videoFrame.height : bounds.height
-    let base = min(isFullscreen ? 27.0 : 23.0, max(isFullscreen ? 18.0 : 13.0, referenceHeight * 0.063)) * scale
-    translation.font = font(base, preferred: style.font, weight: .semibold)
-    original.font = font(base * 0.88, preferred: style.font, weight: .medium)
+    let base = min(isFullscreen ? 27.0 : 23.0, max(isFullscreen ? 18.0 : 13.0, referenceHeight * 0.063))
+    translation.font = font(base * zhScale, preferred: style.font, weight: .semibold)
+    original.font = font(base * 0.88 * origScaleVal, preferred: style.font, weight: .medium)
     translation.isHidden = !labels.contains(translation)
     original.isHidden = !labels.contains(original)
     let width = min(bounds.width * 0.93, 760)
     let sizes = labels.map { $0.sizeThatFits(CGSize(width: max(0, width - 16), height: .greatestFiniteMagnitude)) }
     let horizontal = min(width, (sizes.map(\.width).max() ?? 0) + 16)
     let height = sizes.map(\.height).reduce(10, +) + CGFloat(max(0, labels.count - 1)) * 2
+    let liftPct = CGFloat(min(70.0, max(-4.0, style.lift ?? 0)))
     let bottomInset = isFullscreen ? max(72, safeAreaInsets.bottom + 48) : max(6, bounds.height * 0.035)
     let maxY = bounds.height - height - bottomInset
     let yBelowPicture = videoFrame.maxY + 10
-    let yCaption = isFullscreen && !videoFrame.isEmpty && yBelowPicture <= maxY ? yBelowPicture : maxY
+    let baseY = isFullscreen && !videoFrame.isEmpty && yBelowPicture <= maxY ? yBelowPicture : maxY
+    let liftedY = baseY - (liftPct / 100.0) * referenceHeight
+    let minY = max(6, safeAreaInsets.top + 6)
+    let yCaption = min(max(minY, liftedY), max(minY, bounds.height - height - 4))
     backing.frame = CGRect(x: (bounds.width - horizontal) / 2, y: yCaption, width: horizontal, height: height)
     var y: CGFloat = 5
     for (label, size) in zip(labels, sizes) {
@@ -389,7 +423,12 @@ private final class CaptionOverlay: UIView {
   }
 
   private func font(_ size: CGFloat, preferred: String, weight: UIFont.Weight) -> UIFont {
-    if preferred == "serif", let face = UIFont(name: "STSongti-SC-Regular", size: size) { return face }
+    if preferred == "serif" {
+      let base = UIFont.systemFont(ofSize: size, weight: weight)
+      if let desc = base.fontDescriptor.withDesign(.serif) {
+        return UIFont(descriptor: desc, size: size)
+      }
+    }
     if preferred == "kai", let face = UIFont(name: "STKaitiSC-Regular", size: size) { return face }
     return .systemFont(ofSize: size, weight: weight)
   }

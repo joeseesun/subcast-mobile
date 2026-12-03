@@ -82,6 +82,76 @@ final class ICloudSync: NSObject, UIDocumentPickerDelegate {
     return nil
   }
 
+  private func discoverUbiquitousFile(relPath: String, timeout: TimeInterval) -> URL? {
+    guard !Thread.isMainThread else { return nil }
+    let fileName = (relPath as NSString).lastPathComponent
+    guard !fileName.isEmpty else { return nil }
+    let sem = DispatchSemaphore(value: 0)
+    var foundURL: URL?
+    var finished = false
+    let lock = NSLock()
+    var queryRef: NSMetadataQuery?
+    var observer: NSObjectProtocol?
+
+    let finish: (URL?) -> Void = { url in
+      lock.lock()
+      if finished {
+        lock.unlock()
+        return
+      }
+      finished = true
+      foundURL = url
+      lock.unlock()
+      DispatchQueue.main.async {
+        if let obs = observer {
+          NotificationCenter.default.removeObserver(obs)
+          observer = nil
+        }
+        if let q = queryRef {
+          q.stop()
+          queryRef = nil
+        }
+      }
+      sem.signal()
+    }
+
+    DispatchQueue.main.async {
+      let query = NSMetadataQuery()
+      query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+      query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, fileName)
+      queryRef = query
+      observer = NotificationCenter.default.addObserver(
+        forName: .NSMetadataQueryDidFinishGathering,
+        object: query,
+        queue: .main
+      ) { _ in
+        query.disableUpdates()
+        var match: URL?
+        for idx in 0..<query.resultCount {
+          if let item = query.result(at: idx) as? NSMetadataItem,
+             let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL {
+            if url.path.hasSuffix("/\(relPath)") {
+              match = url
+              break
+            }
+            if match == nil { match = url }
+          }
+        }
+        finish(match)
+      }
+      query.start()
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+        finish(nil)
+      }
+    }
+
+    _ = sem.wait(timeout: .now() + timeout + 0.5)
+    lock.lock()
+    let result = foundURL
+    lock.unlock()
+    return result
+  }
+
   func status() -> ICloudStatusPayload {
     guard let (url, mode) = activeFolder() else {
       if FileManager.default.ubiquityIdentityToken == nil {
@@ -93,10 +163,15 @@ final class ICloudSync: NSObject, UIDocumentPickerDelegate {
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     let fileURL = url.appendingPathComponent(syncFileName)
     let stubURL = url.appendingPathComponent(".\(syncFileName).icloud")
-    if mode == "container" && !FileManager.default.fileExists(atPath: fileURL.path) && FileManager.default.fileExists(atPath: stubURL.path) {
-      try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
+    var hasFile = FileManager.default.fileExists(atPath: fileURL.path) || FileManager.default.fileExists(atPath: stubURL.path)
+    if mode == "container" && !FileManager.default.fileExists(atPath: fileURL.path) {
+      if FileManager.default.fileExists(atPath: stubURL.path) {
+        try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
+      } else if let discovered = discoverUbiquitousFile(relPath: syncFileName, timeout: 3.0) {
+        try? FileManager.default.startDownloadingUbiquitousItem(at: discovered)
+        hasFile = true
+      }
     }
-    let hasFile = FileManager.default.fileExists(atPath: fileURL.path) || FileManager.default.fileExists(atPath: stubURL.path)
     let displayPath = mode == "container"
       ? "iCloud 云盘 / SubCast"
       : (url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent)
@@ -192,17 +267,32 @@ final class ICloudSync: NSObject, UIDocumentPickerDelegate {
 
     let parentURL = fileURL.deletingLastPathComponent()
     let stubURL = parentURL.appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
-    let dlStatus = (try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
-    if !FileManager.default.fileExists(atPath: fileURL.path)
-      && (FileManager.default.fileExists(atPath: stubURL.path) || dlStatus == .notDownloaded) {
-      try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
-      for _ in 0..<24 {
-        if FileManager.default.fileExists(atPath: fileURL.path) {
+    var dlStatus = (try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+    var discoveredURL: URL?
+    if mode == "container"
+      && !FileManager.default.fileExists(atPath: fileURL.path)
+      && !FileManager.default.fileExists(atPath: stubURL.path)
+      && dlStatus != .notDownloaded {
+      discoveredURL = discoverUbiquitousFile(relPath: relPath, timeout: 6.0)
+      if let dURL = discoveredURL {
+        fileURL = dURL
+        dlStatus = (try? dURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+      }
+    }
+    let needsMaterialize = discoveredURL != nil
+      || FileManager.default.fileExists(atPath: stubURL.path)
+      || dlStatus == .notDownloaded
+    if (!FileManager.default.fileExists(atPath: fileURL.path) || dlStatus == .notDownloaded) && needsMaterialize {
+      try? FileManager.default.startDownloadingUbiquitousItem(at: discoveredURL ?? fileURL)
+      for _ in 0..<60 {
+        let curStatus = (try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+        if FileManager.default.fileExists(atPath: fileURL.path) && curStatus != .notDownloaded {
           break
         }
         Thread.sleep(forTimeInterval: 0.25)
       }
-      guard FileManager.default.fileExists(atPath: fileURL.path) else {
+      let finalStatus = (try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+      guard FileManager.default.fileExists(atPath: fileURL.path), finalStatus != .notDownloaded else {
         throw NSError(domain: "SubCastICloud", code: 5, userInfo: [
           NSLocalizedDescriptionKey: "iCloud 正在下载同步文件，请稍后再试"
         ])

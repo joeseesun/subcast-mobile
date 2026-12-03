@@ -36,7 +36,58 @@
     --accent-text: #ffac8b;
     --accent-soft: #47291f;
     --active-line: #342620;
+    --mark: #6b3a1a;
+    --danger: #f97066;
+    --ok: #ef936f;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
   }
+}
+:root[data-theme="light"] {
+  --bg: #faf7f1;
+  --panel: #fffdf9;
+  --sidebar: #f0e9df;
+  --line: #e8dfd4;
+  --line-strong: #cdbfb1;
+  --text: #251d19;
+  --text-2: #584a42;
+  --muted: #74645a;
+  --ink: #271c17;
+  --on-ink: #fffaf3;
+  --soft: #f2ebe2;
+  --soft-hover: #e9ddcf;
+  --accent: #b74129;
+  --accent-text: #a63520;
+  --accent-soft: #f7e6da;
+  --active-line: #f7ede4;
+  --mark: #ffe1c2;
+  --danger: #d92d20;
+  --ok: #0d7a68;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06);
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --bg: #191411;
+  --panel: #241c18;
+  --sidebar: #201814;
+  --line: #392b25;
+  --line-strong: #68534a;
+  --text: #f4eae0;
+  --text-2: #d0bbac;
+  --muted: #b59d8e;
+  --ink: #f5e7db;
+  --on-ink: #261b16;
+  --soft: #2e231d;
+  --soft-hover: #433029;
+  --accent: #ef936f;
+  --accent-text: #ffac8b;
+  --accent-soft: #47291f;
+  --active-line: #342620;
+  --mark: #6b3a1a;
+  --danger: #f97066;
+  --ok: #ef936f;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+  color-scheme: dark;
 }
 
 .page-heading {
@@ -198,6 +249,8 @@
 @media (prefers-color-scheme: dark) {
   .m-episode .controls > .play-btn { background: var(--accent); color: #291a14; }
 }
+:root[data-theme="light"] .m-episode .controls > .play-btn { background: var(--accent-text); color: #fff8ec; }
+:root[data-theme="dark"] .m-episode .controls > .play-btn { background: var(--accent); color: #291a14; }
 .m-episode .controls .rate-btn { background: var(--soft); color: var(--text-2); border-radius: 12px; }
 .m-episode .controls .rate-btn.fast { background: var(--accent-soft); color: var(--accent-text); }
 .mobile-sheet { box-shadow: 0 -12px 46px #140d0926; border-radius: 28px 28px 0 0; }

@@ -116,8 +116,8 @@ button { touch-action: manipulation; }
 .m-audio-stage .cover-play img, .m-audio-stage .cover-play .cover-fallback { width: 88px !important; height: 88px; border-radius: 12px; }
 .m-audio-stage .cover-play-btn { width: 40px; height: 40px; }
 .m-audio-stage .audio-sub { flex: 1; min-width: 0; text-align: left; max-height: 96px; overflow: hidden; }
-.m-audio-stage .asub .sub-zh { font-size: 15px; }
-.m-audio-stage .asub .sub-orig { font-size: 13px; }
+.m-audio-stage .asub .sub-zh { font-size: calc(15px * var(--sub-scale, 1)); }
+.m-audio-stage .asub .sub-orig { font-size: calc(13px * var(--sub-orig-scale, var(--sub-scale, 1))); }
 .m-ep-top .controls { flex-wrap: wrap; row-gap: 6px; padding: 6px 8px; }
 .m-play { align-self: stretch; height: 44px; justify-content: center; }
 .m-ep-tabs { flex: 1; min-height: 0; border-left: 0 !important; display: flex; flex-direction: column; }
@@ -473,10 +473,65 @@ button { touch-action: manipulation; }
 .system-video-frame .inline-video-toggle > span { color: #fff9ee; }
 .video-dock.floating:has(.system-video-frame) { visibility: hidden; pointer-events: none; }
 .video:has(.system-video-frame) > .subtitle-overlay { z-index: 2; pointer-events: none; }
+.video:has(.inline-yt-frame) > .subtitle-overlay { display: none; }
+
+/* Prominent add-podcast triggers & import cards */
+.heading-tools { display: flex; align-items: center; gap: 8px; }
+.heading-tool-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 36px; padding: 0 12px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel);
+  color: var(--accent-text); font: inherit; font-size: 13.5px; font-weight: 600;
+}
+.heading-tool-pill:active { background: var(--soft); }
+.sub-add-box {
+  width: 100%; height: 100%; border-radius: 14px;
+  display: grid; place-items: center;
+  border: 1.5px dashed color-mix(in srgb, var(--accent-text) 38%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  color: var(--accent-text);
+}
+.sub-tile-add .sub-name { color: var(--accent-text); font-weight: 600; }
+.import-stack { display: flex; flex-direction: column; gap: 12px; padding-bottom: 12px; }
+.import-card-head { display: flex; gap: 12px; align-items: flex-start; }
+.import-card-head h3 { margin: 0; font-size: 16px; }
+.import-card-head p { margin: 3px 0 0; font-size: 13px; line-height: 1.45; }
+.import-icon-badge {
+  flex: none; width: 36px; height: 36px; border-radius: 10px;
+  display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent-text);
+}
+.import-card-head .sync-badge { margin-inline-start: auto; flex: none; }
+.settings-list .sync-badge { flex: none; }
+@media (max-width: 560px) {
+  .sync-cards.three { grid-template-columns: 1fr; }
+  .sync-join-row { flex-direction: column; align-items: stretch; }
+}
+.import-guide { border-top: 1px solid var(--line); padding-top: 10px; }
+.import-guide summary { cursor: pointer; font-size: 13.5px; font-weight: 600; color: var(--accent-text); list-style: none; }
+.import-guide summary::-webkit-details-marker { display: none; }
+.import-guide ol { margin: 8px 0 0; padding-inline-start: 18px; display: grid; gap: 5px; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.import-tips { margin: 0; padding-inline-start: 18px; display: grid; gap: 6px; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.import-tips code { font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--soft); color: var(--text); }
+.paste-chip { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; }
+.import-failed-list { display: grid; gap: 8px; }
+.import-overseas-tip { margin: 0 0 8px; padding: 8px 10px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--text); font-size: 12.5px; line-height: 1.4; }
+.import-fail-row { display: grid; gap: 4px; padding: 10px 12px; border-radius: 10px; background: var(--soft); }
+.import-fail-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.import-fail-row strong { font-size: 14px; color: var(--text); flex: 1; min-width: 0; }
+.import-fail-row small { font-size: 12px; color: var(--muted); line-height: 1.35; }
+.import-alt-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--accent-text); font: inherit; font-size: 12px; font-weight: 500; }
+.import-alt-list { display: grid; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
+.import-alt-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 8px; background: var(--panel); color: var(--text); text-align: left; font: inherit; }
+.import-alt-row img, .import-alt-row .import-ph { width: 32px; height: 32px; border-radius: 6px; object-fit: cover; flex: none; }
+.import-alt-meta { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.import-alt-meta > span { font-size: 13px; font-weight: 500; }
+.import-alt-pick { flex: none; font-size: 12px; font-weight: 600; color: var(--accent-text); }
 
 /* ---- Mobile visual polish (video episode, compact thumbnail, transcript toolbar, theater fullscreen) ---- */
 /* Compact video thumbnail (e.g. while reading 精读) and floating PiP must not render oversized subtitles inside the tiny frame. */
 .video-dock[data-compact] { overflow: hidden; border-radius: 7px; }
+.video-dock[data-compact] .video-host { width: 320px !important; height: 180px !important; transform: scale(0.2375, 0.2444); transform-origin: 0 0; pointer-events: none; }
 .video-dock[data-compact] .subtitle-overlay,
 .video-dock.floating .subtitle-overlay { display: none !important; }
 
@@ -519,11 +574,15 @@ button { touch-action: manipulation; }
 .m-episode .status-line button.btn.sm { min-height: 32px; height: 32px; padding: 0 10px; font-size: 12.5px; flex: none; }
 .m-episode .status-line .icon-btn { min-width: 36px; min-height: 36px; width: 36px; height: 36px; flex: none; }
 
-/* Portrait inline video subtitles: keep readable and avoid covering YouTube's bottom scrub bar. */
-.video:not(.theater) > .subtitle-overlay { bottom: 6px; left: 4%; right: 4%; pointer-events: none; }
+/* Portrait inline video subtitles: keep readable, scale independently, support touch drag (`--sub-lift`), and avoid covering YouTube's scrub bar. */
+.video:not(.theater) > .subtitle-overlay { bottom: clamp(2%, calc(4% + var(--sub-lift, 0%)), 82%); left: 4%; right: 4%; pointer-events: none; }
 .video:not(.theater) > .subtitle-overlay .sub-box { padding: 3px 8px; border-radius: 6px; background: rgba(0, 0, 0, 0.56); }
-.video:not(.theater) > .subtitle-overlay .sub-zh { font-size: 13.5px; line-height: 1.3; }
-.video:not(.theater) > .subtitle-overlay .sub-orig { font-size: 11.5px; line-height: 1.28; }
+.video:not(.theater) > .subtitle-overlay .sub-zh { font-size: calc(13.5px * var(--sub-scale, 1)); line-height: 1.3; }
+.video:not(.theater) > .subtitle-overlay .sub-orig { font-size: calc(11.5px * var(--sub-orig-scale, var(--sub-scale, 1))); line-height: 1.28; }
+.video .subtitle-overlay .sub-box { pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; cursor: ns-resize; }
+.video .subtitle-overlay .sub-box.dragging { outline: 1.5px dashed rgba(255, 255, 255, 0.72); outline-offset: 2px; }
+:root[data-sub-look="outline"] .video:not(.theater) > .subtitle-overlay .sub-box,
+:root[data-sub-look="outline"] .video.theater > .subtitle-overlay .sub-box { background: transparent; backdrop-filter: none; padding: 0; }
 
 /* Landscape theater full screen on Android: fill the entire viewport with a clear exit button and legible bilingual captions. */
 .video-dock.theater-host {
@@ -548,6 +607,18 @@ button { touch-action: manipulation; }
   inset: 0 !important;
   transform: none !important;
 }
+.video.theater .theater-tune {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top, 14px));
+  right: calc(max(16px, env(safe-area-inset-right, 16px)) + 52px);
+  z-index: 20;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  backdrop-filter: blur(8px);
+}
 .video.theater .theater-exit {
   position: fixed;
   top: max(14px, env(safe-area-inset-top, 14px));
@@ -561,7 +632,7 @@ button { touch-action: manipulation; }
   backdrop-filter: blur(8px);
 }
 .video.theater .subtitle-overlay {
-  bottom: max(18px, 5vh) !important;
+  bottom: clamp(3%, calc(max(18px, 5vh) + var(--sub-lift, 0%)), 82%) !important;
   left: 6% !important;
   right: 6% !important;
   pointer-events: none;
@@ -571,3 +642,145 @@ button { touch-action: manipulation; }
   border-radius: 10px;
   background: rgba(0, 0, 0, 0.55);
 }
+.video.theater .subtitle-overlay .sub-zh { font-size: calc(clamp(16px, 5.4cqh, 38px) * var(--sub-scale, 1)); }
+.video.theater .subtitle-overlay .sub-orig { font-size: calc(clamp(13px, 4.0cqh, 28px) * var(--sub-orig-scale, var(--sub-scale, 1))); }
+
+/* ---- Quick Aa subtitle tuning half-sheet (keeps top video visible and live) ---- */
+.ios-setting-pad { padding: 12px 14px; }
+.reading-preview-off { color: rgba(255, 255, 255, 0.65); font-size: 13px; margin: 0; align-self: center; }
+
+.sub-size-sliders { display: grid; gap: 8px; width: 100%; }
+.sub-size-row { display: grid; grid-template-columns: 62px minmax(0, 1fr) 46px; align-items: center; gap: 10px; font-size: 14px; color: var(--text); }
+.sub-size-label { color: var(--text-2); font-size: 13.5px; }
+.sub-size-row input[type="range"] { width: 100%; margin: 0; accent-color: var(--accent); height: 24px; cursor: pointer; }
+.sub-size-val { text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; color: var(--text-2); }
+.sub-size-foot { display: flex; justify-content: flex-end; }
+
+.sub-tune-layer { position: fixed; inset: 0; z-index: 520; pointer-events: none; display: flex; align-items: flex-end; justify-content: center; }
+.sub-tune-backdrop { position: absolute; inset: 0; pointer-events: auto; background: transparent; }
+.sub-tune-sheet {
+  position: relative;
+  pointer-events: auto;
+  width: 100%;
+  max-width: 540px;
+  max-height: min(50dvh, 460px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px 20px 0 0;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.14);
+  border-top: 1px solid var(--line);
+  padding-bottom: calc(10px + var(--safe-bottom));
+}
+.sub-tune-sheet .sheet-grabber { flex: none; margin-bottom: 2px; }
+.sub-tune-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 16px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.sub-tune-title-wrap { display: flex; align-items: center; gap: 10px; }
+.sub-tune-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+.sub-tune-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+}
+.sub-tune-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 16px 14px;
+  display: grid;
+  gap: 10px;
+  overscroll-behavior: contain;
+}
+.sub-tune-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+.sub-tune-switch input[role="switch"] {
+  appearance: none;
+  width: 46px;
+  height: 28px;
+  flex: none;
+  border: 0;
+  border-radius: 16px;
+  padding: 3px;
+  background: var(--soft-hover);
+  transition: background .18s ease;
+}
+.sub-tune-switch input[role="switch"]::before {
+  content: "";
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform .18s ease;
+}
+.sub-tune-switch input[role="switch"]:checked { background: var(--accent); }
+.sub-tune-switch input[role="switch"]:checked::before { transform: translateX(18px); }
+.sub-tune-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sub-tune-row .seg-control button { min-height: 30px; padding: 0 10px; font-size: 13px; }
+.sub-tune-label { font-size: 13.5px; color: var(--text-2); flex: none; }
+.sub-tune-block { display: grid; gap: 8px; }
+.sub-font-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.sub-font-chip {
+  min-height: 36px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sub-font-chip.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.sub-tune-hint { margin: 0; font-size: 12px; color: var(--muted); }
+
+/* Android in-app QR scan for Cloud Sync pairing (QrScanner.tsx). */
+.qr-scan { position: fixed; inset: 0; z-index: 600; background: #000; display: flex; align-items: center; justify-content: center; }
+.qr-scan-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.qr-scan-frame { position: relative; width: min(64vw, 280px); aspect-ratio: 1; border-radius: 18px; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45); border: 2px solid rgba(255, 255, 255, 0.85); }
+.qr-scan-hint { position: absolute; left: 24px; right: 24px; bottom: calc(env(safe-area-inset-bottom, 0px) + 48px); margin: 0; text-align: center; color: #fff; font-size: 15px; line-height: 1.45; text-wrap: balance; }
+.qr-scan-close { position: absolute; top: calc(env(safe-area-inset-top, 0px) + 14px); right: 14px; width: 44px; height: 44px; border-radius: 22px; border: 0; background: rgba(0, 0, 0, 0.5); color: #fff; display: grid; place-items: center; }
+
+/* App update (Android sideload): status text in the About row, download progress over any screen. */
+/* Icon first, label next to it, status on the right; the generic rule would push a lone icon to the end. */
+.ios-setting-action.update-action { justify-content: flex-start; }
+.ios-setting-action.update-action > svg { margin: 0; color: var(--accent); }
+.ios-setting-action.update-action .update-status { margin-inline-start: auto; }
+.update-pill { position: fixed; left: 50%; bottom: calc(var(--nav-h) + var(--safe-bottom) + 12px); transform: translateX(-50%); z-index: 110; display: inline-flex; align-items: center; gap: 8px; padding: 9px 16px; border-radius: 999px; overflow: hidden; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.update-pill-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--accent); transform-origin: left center; transition: transform .2s linear; }

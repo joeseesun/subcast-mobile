@@ -29,11 +29,15 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
   useEffect(() => {
     if (editing) return;
     let active = true;
-    void Promise.all(providerIds.split(",").filter(Boolean).map(async (id) =>
-      [id, await api.hasApiKey(id).catch(() => false)] as const)).then((matches) => {
-      if (active) setKeys(Object.fromEntries(matches));
-    });
-    return () => { active = false; };
+    const refresh = () => {
+      void Promise.all(providerIds.split(",").filter(Boolean).map(async (id) =>
+        [id, await api.hasApiKey(id).catch(() => false)] as const)).then((matches) => {
+        if (active) setKeys(Object.fromEntries(matches));
+      });
+    };
+    refresh();
+    window.addEventListener("subcast-keys-changed", refresh);
+    return () => { active = false; window.removeEventListener("subcast-keys-changed", refresh); };
   }, [providerIds, editing]);
 
   const ready = (p: Provider) => !p.needsKey || keys[p.id];
@@ -80,6 +84,16 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
       <button className="ios-setting-action" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
         {nameOf(settings.chatProvider)}<ChevronDown size={16} className={advanced ? "flip" : ""} />
       </button>
+      <SettingSelect
+        label={t("深度思考")}
+        value={settings.thinkingMode ?? "off"}
+        options={[
+          ["off", t("关闭思考（推荐）")],
+          ["auto", t("轻量思考（高预算）")],
+          ["high", t("深度思考（64K 预算）")],
+        ]}
+        onChange={(thinkingMode) => void saveSettings({ thinkingMode: thinkingMode as "off" | "auto" | "high" })}
+      />
       {advanced && <>
         <SettingSelect label={t("问答和导读")} value={settings.chatProvider} options={withCurrent(settings.chatProvider)}
           onChange={(chatProvider) => void saveSettings({ chatProvider, chatModel: "", modelChosen: true })} />

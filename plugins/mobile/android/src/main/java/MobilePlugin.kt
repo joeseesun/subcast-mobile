@@ -3,14 +3,20 @@ package ai.qiaomu.subcast.mobileplugin
 import android.Manifest
 import android.app.Activity
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Patterns
 import android.view.HapticFeedbackConstants
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
@@ -19,6 +25,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -47,7 +54,18 @@ class SavePhotoArgs {
 }
 
 @InvokeArg
+class AppearanceArgs {
+    var mode: String = "auto"
+}
+
+@InvokeArg
+class ReadTextFileArgs {
+    var url: String = ""
+}
+
+@InvokeArg
 class NowPlayingArgs {
+    var episodeId: String? = null
     var title: String = ""
     var artist: String? = null
     var artwork: String? = null
@@ -55,22 +73,68 @@ class NowPlayingArgs {
     var position: Double? = null
     var rate: Double? = null
     var playing: Boolean = false
+    var skipForward: Double? = null
+    var skipBackward: Double? = null
 }
 
-/** Background audio (a media-playback foreground service), the media notification and the share sheet. */
+@InvokeArg
+class PodcastAudioArgs {
+    var session: String = ""
+    var action: String = ""
+    var episodeId: String? = null
+    var url: String? = null
+    var value: Double? = null
+    var rate: Double? = null
+    var video: Boolean? = null
+    var revision: Int? = null
+}
+
+/** Background audio (a media-playback foreground service), native MediaPlayer, the media notification and the share sheet. */
 @TauriPlugin
 class MobilePlugin(private val activity: Activity) : Plugin(activity) {
     private var askedNotifications = false
     private var pluginWebView: WebView? = null
+    private val podcast by lazy { PodcastAudio(activity.applicationContext) }
+
+    companion object {
+        private val pendingUrls = mutableListOf<String>()
+        @Volatile
+        private var listenerReady = false
+        @Volatile
+        var instance: MobilePlugin? = null
+
+        @JvmStatic
+        fun pushIncomingUrl(url: String) {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return
+            val plugin = instance
+            if (plugin != null && listenerReady) {
+                val payload = JSObject().apply {
+                    put("urls", org.json.JSONArray(listOf(trimmed)))
+                }
+                plugin.trigger("open-url", payload)
+            } else {
+                synchronized(pendingUrls) {
+                    pendingUrls.add(trimmed)
+                }
+            }
+        }
+    }
 
     override fun load(webView: WebView) {
+        instance = this
+        listenerReady = false
         pluginWebView = webView
-        // Media buttons in the notification / on a headset come back to the page as the `remote` event.
+        PlaybackService.nativeAudio = podcast
+        podcast.onNowPlayingRefresh = { playing, pos, dur ->
+            PlaybackService.syncTransport(activity.applicationContext, playing, pos, dur)
+        }
+        podcast.notify = { data ->
+            trigger("podcast", data)
+        }
+        // Media buttons in the notification / on a headset come back to the page as the `remote` event (WebView fallback).
         PlaybackService.onRemote = { action, position ->
-            val data = JSObject()
-            data.put("action", action)
-            if (position != null) data.put("position", position)
-            trigger("remote", data)
+            wakeWebViewAndTriggerRemote(action, position)
         }
         // A web view keeps playing in the background only if its timers and media are not paused with the activity.
         webView.settings.mediaPlaybackRequiresUserGesture = false
@@ -102,6 +166,38 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
     private var safeLeft = 0f
     private var safeRight = 0f
 
+    private fun runOnMain(work: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            work()
+        } else {
+            val wv = pluginWebView
+            if (wv != null) wv.post(work) else activity.runOnUiThread(work)
+        }
+    }
+
+    private fun wakeWebViewAndTriggerRemote(action: String, position: Double? = null) {
+        runOnMain {
+            pluginWebView?.onResume()
+            pluginWebView?.resumeTimers()
+            val data = JSObject()
+            data.put("action", action)
+            if (position != null) data.put("position", position)
+            trigger("remote", data)
+        }
+    }
+
+    fun prepareWebViewBackgroundTransition() {
+        runOnMain {
+            val data = JSObject()
+            data.put("action", "background-prepare")
+            trigger("remote", data)
+        }
+    }
+
+    fun resumeWebViewAfterBackground() {
+        wakeWebViewAndTriggerRemote("background-resume", null)
+    }
+
     /** The bar heights, for a page that loaded after the insets arrived. */
     @Command
     fun insets(invoke: Invoke) {
@@ -113,15 +209,68 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(r)
     }
 
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onPause() {
+        podcast.saveCheckpoint(force = true)
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onStop() {
+        podcast.saveCheckpoint(force = true)
+    }
+
+    @Command
+    fun podcastAudio(invoke: Invoke) {
+        val args = invoke.parseArgs(PodcastAudioArgs::class.java)
+        if (args.action == "checkpoint") {
+            val cp = podcast.readCheckpoint()
+            if (cp != null) invoke.resolve(cp) else invoke.resolve()
+            return
+        }
+        if (args.video == true) {
+            invoke.reject("Native video is unavailable on Android")
+            return
+        }
+        podcast.apply(
+            action = args.action,
+            commandSession = args.session,
+            episodeId = args.episodeId,
+            url = args.url,
+            value = args.value,
+            commandRate = args.rate,
+            commandRevision = args.revision,
+        )
+        invoke.resolve()
+    }
+
     @Command
     fun nowPlaying(invoke: Invoke) {
         val args = invoke.parseArgs(NowPlayingArgs::class.java)
-        if (args.playing && !askedNotifications && Build.VERSION.SDK_INT >= 33 &&
+        val sameEpisode = args.episodeId == null || args.episodeId == podcast.currentEpisodeId
+        val useNative = podcast.hasActivePlayer && sameEpisode
+        val effectivePlaying = if (useNative) podcast.isPlayingOrWantsPlay else args.playing
+        val effectivePosition = if (useNative) podcast.currentTimeSeconds else (args.position ?: 0.0)
+        val effectiveDuration = if (useNative && (args.duration ?: 0.0) <= 0.0) podcast.durationSeconds else (args.duration ?: 0.0)
+        if (effectivePlaying && !askedNotifications && Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askedNotifications = true
             ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7301)
         }
-        PlaybackService.update(activity, PlaybackService.Info(args.title, args.artist, args.artwork, args.duration ?: 0.0, args.position ?: 0.0, args.rate ?: 1.0, args.playing))
+        PlaybackService.update(
+            activity,
+            PlaybackService.Info(
+                title = args.title,
+                artist = args.artist,
+                artwork = args.artwork,
+                duration = effectiveDuration,
+                position = effectivePosition,
+                rate = args.rate ?: 1.0,
+                playing = effectivePlaying,
+                skipForward = (args.skipForward ?: 30.0).toInt(),
+                skipBackward = (args.skipBackward ?: 15.0).toInt(),
+                episodeId = args.episodeId,
+            ),
+        )
         invoke.resolve()
     }
 
@@ -138,19 +287,72 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve()
     }
 
+    /** Latest Android release from subcast.qiaomu.ai: {version, notes, size}. Network work runs off the main thread. */
+    @Command
+    fun checkUpdate(invoke: Invoke) {
+        Thread {
+            try {
+                val r = AppUpdater.manifest()
+                invoke.resolve(JSObject().apply {
+                    put("version", r.version)
+                    put("notes", r.notes)
+                    put("size", r.size)
+                })
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "update check failed")
+            }
+        }.start()
+    }
+
+    /** Downloads the latest APK (event `update-progress`), checks its sha256, then opens the system installer. */
+    @Command
+    fun installUpdate(invoke: Invoke) {
+        Thread {
+            try {
+                val release = AppUpdater.manifest()
+                val apk = AppUpdater.download(activity, release) { received, total ->
+                    runOnMain { trigger("update-progress", JSObject().apply { put("received", received); put("total", total) }) }
+                }
+                runOnMain {
+                    try {
+                        activity.startActivity(AppUpdater.installIntent(activity, apk))
+                        invoke.resolve()
+                    } catch (e: Exception) {
+                        invoke.reject(e.message ?: "cannot open the installer")
+                    }
+                }
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "update failed")
+            }
+        }.start()
+    }
+
     @Command
     fun share(invoke: Invoke) {
         val args = invoke.parseArgs(ShareArgs::class.java)
         val intent = Intent(Intent.ACTION_SEND)
         var file: File? = args.path?.let { File(it) }
         val text = args.text
-        if (file == null && text != null && text.length > 2000 && args.title != null) {
-            // Long text (an OPML export) goes as a file.
-            file = File(activity.cacheDir, args.title!!).apply { writeText(text) }
+        val titleName = args.title?.trim()
+        val looksLikeFile = titleName != null && Regex("\\.(md|markdown|opml|srt|txt|json)$", RegexOption.IGNORE_CASE).containsMatchIn(titleName)
+        if (file == null && text != null && titleName != null && (text.length > 2000 || looksLikeFile)) {
+            // Long text or named export files (.md / .opml / .srt) go as a file for Obsidian / Notion / Feishu.
+            val safeName = titleName
+                .replace(Regex("[/\\\\:*?\"<>|\\r\\n]+"), "_")
+                .take(100)
+                .ifEmpty { "SubCast-export.txt" }
+            file = File(activity.cacheDir, safeName).apply { writeText(text) }
         }
         if (file != null) {
             val uri = FileProvider.getUriForFile(activity, activity.packageName + ".subcast.files", file)
-            intent.type = args.mime ?: if (file.name.endsWith(".png")) "image/png" else "text/plain"
+            val inferredMime = when {
+                file.name.endsWith(".png", ignoreCase = true) -> "image/png"
+                file.name.endsWith(".jpg", ignoreCase = true) || file.name.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+                file.name.endsWith(".md", ignoreCase = true) || file.name.endsWith(".markdown", ignoreCase = true) -> "text/markdown"
+                file.name.endsWith(".opml", ignoreCase = true) || file.name.endsWith(".xml", ignoreCase = true) -> "text/xml"
+                else -> "text/plain"
+            }
+            intent.type = args.mime ?: inferredMime
             intent.putExtra(Intent.EXTRA_STREAM, uri)
             intent.clipData = ClipData.newRawUri(args.title ?: file.name, uri)
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -188,32 +390,76 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         try {
-            val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "subscriptions.opml"
-            val bytes = activity.contentResolver.openInputStream(uri)?.use { input ->
-                val maxBytes = 20 * 1024 * 1024
-                val buf = ByteArray(8192)
-                val out = ByteArrayOutputStream()
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    if (out.size() + n > maxBytes) {
-                        invoke.reject("文件过大，请选择 20 MB 以内的订阅文件")
-                        return
-                    }
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            } ?: run {
-                invoke.reject("无法读取所选文件")
-                return
-            }
-            val content = decodeTextBytes(bytes)
-            invoke.resolve(JSObject().apply {
-                put("name", name)
-                put("content", content)
-            })
+            invoke.resolve(readTextPayload(uri))
         } catch (e: Exception) {
             invoke.reject(e.message ?: "无法读取所选文件")
+        }
+    }
+
+    @Command
+    fun readTextFile(invoke: Invoke) {
+        val args = invoke.parseArgs(ReadTextFileArgs::class.java)
+        val raw = args.url.trim()
+        if (raw.isEmpty()) {
+            invoke.resolve(null)
+            return
+        }
+        val uri = if (raw.startsWith("/")) Uri.fromFile(File(raw)) else Uri.parse(raw)
+        try {
+            invoke.resolve(readTextPayload(uri))
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "无法读取所选文件")
+        }
+    }
+
+    @Command
+    fun detectClipboardUrl(invoke: Invoke) {
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(activity)?.toString()?.trim() ?: ""
+        val hasUrl = text.isNotEmpty() && (Patterns.WEB_URL.matcher(text).find() || Regex("^(https?|feed|podcast)://", RegexOption.IGNORE_CASE).containsMatchIn(text))
+        invoke.resolve(JSObject().apply { put("hasUrl", hasUrl) })
+    }
+
+    @Command
+    fun readClipboardText(invoke: Invoke) {
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(activity)?.toString()
+        invoke.resolve(JSObject().apply { put("text", text) })
+    }
+
+    @Command
+    fun takePendingUrls(invoke: Invoke) {
+        listenerReady = true
+        val items = synchronized(pendingUrls) {
+            val copy = pendingUrls.toList()
+            pendingUrls.clear()
+            copy
+        }
+        invoke.resolve(JSObject().apply {
+            put("urls", org.json.JSONArray(items))
+        })
+    }
+
+    private fun readTextPayload(uri: Uri): JSObject {
+        val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "subscriptions.opml"
+        val bytes = activity.contentResolver.openInputStream(uri)?.use { input ->
+            val maxBytes = 20 * 1024 * 1024
+            val buf = ByteArray(8192)
+            val out = ByteArrayOutputStream()
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                if (out.size() + n > maxBytes) {
+                    throw IllegalArgumentException("文件过大，请选择 20 MB 以内的订阅文件")
+                }
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        } ?: throw IllegalStateException("无法读取所选文件")
+        val content = decodeTextBytes(bytes)
+        return JSObject().apply {
+            put("name", name)
+            put("content", content)
         }
     }
 
@@ -261,6 +507,23 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
             invoke.reject(e.message ?: "无法保存到相册")
+        }
+    }
+
+    @Command
+    fun setAppearance(invoke: Invoke) {
+        val mode = try { invoke.parseArgs(AppearanceArgs::class.java).mode } catch (_: Exception) { "auto" }
+        val isDark = when (mode) {
+            "dark" -> true
+            "light" -> false
+            else -> (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+        activity.runOnUiThread {
+            activity.window.decorView.setBackgroundColor(Color.parseColor(if (isDark) "#191411" else "#FAF7F1"))
+            val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+            controller.isAppearanceLightStatusBars = !isDark
+            controller.isAppearanceLightNavigationBars = !isDark
+            invoke.resolve()
         }
     }
 

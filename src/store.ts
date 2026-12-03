@@ -1,15 +1,54 @@
 import { create } from "zustand";
-import { api, type Episode, type Show } from "./lib/api";
+import { invoke } from "@tauri-apps/api/core";
+import { api, setThinkingModeGetter, type Episode, type Show } from "./lib/api";
 import { DEFAULTS, loadSettings, type Settings } from "./lib/settings";
-import { IS_MAC, setLang, t } from "./lib/i18n";
+import { IS_ANDROID, IS_MAC, setLang, t } from "./lib/i18n";
 import { STORE } from "./lib/edition";
+import { isSaved } from "./lib/offline";
+import { episodeForPlayback, type PlaybackEpisode } from "./lib/playbackMode";
+
+function isEpisodeDone(e: Episode): boolean {
+  if (e.watchedOverride === "done") return true;
+  if (e.watchedOverride === "unseen") return false;
+  const d = e.duration ?? 0;
+  return d > 0 && (e.progress >= d * 0.95 || (d > 300 && d - e.progress <= 90));
+}
+
+let settingsMutatedHook: ((patch: Partial<Settings>) => void) | null = null;
+export function setSettingsMutatedHook(fn: (patch: Partial<Settings>) => void) {
+  settingsMutatedHook = fn;
+}
+setThinkingModeGetter(() => useStore.getState().settings.thinkingMode ?? "off");
+
+const CHECKPOINT_KEY = "subcast.lastPlayback";
+export interface PlaybackCheckpoint { episodeId: string; time: number; updatedAt: number }
+
+export function saveLocalCheckpoint(episodeId: string, time: number, flushBlob = false) {
+  const cp: PlaybackCheckpoint = { episodeId, time: Math.max(0, time), updatedAt: Date.now() };
+  try { localStorage.setItem(CHECKPOINT_KEY, JSON.stringify(cp)); } catch { /* ignore */ }
+  if (flushBlob) void api.setBlob("_app", "last_playback", JSON.stringify(cp)).catch(() => {});
+}
+
+function parseCheckpoint(raw: string | null | undefined): PlaybackCheckpoint | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<PlaybackCheckpoint>;
+    if (typeof v.episodeId === "string" && v.episodeId && typeof v.time === "number" && Number.isFinite(v.time)) {
+      return { episodeId: v.episodeId, time: Math.max(0, v.time), updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : 0 };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
 
 export interface ShowFinder {
   searchOpen: boolean;
   query: string;
-  filter: "all" | "unplayed" | "subs";
+  filter: "all" | "unplayed" | "played" | "subs";
+  sort?: "newest" | "oldest";
   month: string | null;
 }
+
+export type ChannelPreviewMeta = { title?: string; author?: string; cover?: string };
 
 export type View =
   | { kind: "latest" }
@@ -18,9 +57,10 @@ export type View =
   | { kind: "discover" }
   | { kind: "downloads" }
   | { kind: "notes" }
+  | { kind: "research" }
   | { kind: "library" }
   | { kind: "show"; id: string; finder?: ShowFinder }
-  | { kind: "channel"; input: string }
+  | { kind: "channel"; input: string; meta?: ChannelPreviewMeta }
   | { kind: "episode"; id: string };
 
 export interface PlayerHandle {
@@ -34,6 +74,8 @@ export interface PlayerHandle {
   /** The episode this player plays. A video's player can be ready before the episode becomes current. */
   episodeId?: string;
   systemVideo?: boolean;
+  onBackgroundPrepare?(): void;
+  onBackgroundResume?(): void;
 }
 
 interface State {
@@ -46,7 +88,7 @@ interface State {
   view: View;
   history: View[];
   /** The episode loaded in the player (may differ from the one being viewed). */
-  current: Episode | null;
+  current: PlaybackEpisode | null;
   time: number;
   bufferedUntil: number;
   length: number;
@@ -62,6 +104,8 @@ interface State {
   theater?: boolean;
   /** Which tab the add dialog opens on. */
   addTab?: "search" | "link" | "import";
+  addPrefill?: string | null;
+  pendingImportFile?: { name: string; content: string } | null;
   toast: string | null;
   toastKind?: "cache";
   settingsOpen: boolean;
@@ -107,6 +151,46 @@ export const useStore = create<State>((set, get) => ({
     const [settings, shows] = await Promise.all([loadSettings(), api.listShows()]);
     setLang(settings.uiLang);
     set({ settings, shows, ready: true });
+    // Restore the last active episode (paused) so the MiniPlayer & progress survive interruption or background kill.
+    void (async () => {
+      try {
+        const [nativeCp, blobRaw] = await Promise.all([
+          IS_MAC || IS_ANDROID
+            ? invoke<Partial<PlaybackCheckpoint> | null>("plugin:mobile|podcast_audio", { command: { session: "", action: "checkpoint" } }).catch(() => null)
+            : Promise.resolve(null),
+          api.getBlob("_app", "last_playback").catch(() => null),
+        ]);
+        const candidates = [
+          nativeCp && typeof nativeCp.episodeId === "string" && typeof nativeCp.time === "number"
+            ? { episodeId: nativeCp.episodeId, time: Math.max(0, nativeCp.time), updatedAt: typeof nativeCp.updatedAt === "number" ? nativeCp.updatedAt : 0 }
+            : null,
+          parseCheckpoint((() => { try { return localStorage.getItem(CHECKPOINT_KEY); } catch { return null; } })()),
+          parseCheckpoint(blobRaw),
+        ].filter((c): c is PlaybackCheckpoint => !!c && !!c.episodeId);
+        candidates.sort((a, b) => b.updatedAt - a.updatedAt);
+        let target: Episode | null = null;
+        let targetTime = 0;
+        if (candidates[0]) {
+          const ep = await api.getEpisode(candidates[0].episodeId).catch(() => null);
+          if (ep && !isEpisodeDone(ep)) {
+            target = ep;
+            targetTime = candidates[0].time > ep.progress + 1 || ep.progress <= 0.5 ? candidates[0].time : ep.progress;
+            if (targetTime > ep.progress + 1) void api.setProgress(ep.id, targetTime).catch(() => {});
+          }
+        }
+        if (!target) {
+          const recent = await api.recentEpisodes().catch(() => [] as Episode[]);
+          const fallback = recent.find((e) => !isEpisodeDone(e) && e.progress > 5 && (e.audioUrl || e.videoId));
+          if (fallback) {
+            target = fallback;
+            targetTime = fallback.progress;
+          }
+        }
+        if (target && !get().current && get().playWhenReady !== target.id) {
+          get().load({ ...target, progress: targetTime });
+        }
+      } catch { /* ignore */ }
+    })();
     // First launch with the voice services: keep Doubao for whoever set it up, else Edge (voices.ts).
     void import("./lib/voices").then((m) => m.chooseDefaultEngine()).catch(() => {});
     void get().checkUpdates();
@@ -143,6 +227,7 @@ export const useStore = create<State>((set, get) => ({
     if (patch.uiLang) setLang(patch.uiLang);
     set({ settings });
     await api.setSettings(settings);
+    settingsMutatedHook?.(patch);
   },
   openEpisode(ep) {
     // The episode page decides whether to load it into the player (it leaves a playing episode alone).
@@ -151,15 +236,16 @@ export const useStore = create<State>((set, get) => ({
   load(ep) {
     const s = get();
     if (s.current?.id === ep.id) return;
-    // Store edition on iPhone: YouTube only plays in its own player sheet, so an episode that also has podcast audio
-    // plays that audio right here, with its subtitles; the video stays one tap away (音频/视频).
-    if (STORE && IS_MAC && ep.videoId && ep.audioUrl) ep = { ...ep, videoId: undefined };
+    const saved = isSaved(ep.id);
+    const preferAudio = s.settings.audioOnlyByDefault || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl);
+    const current = episodeForPlayback(ep, preferAudio ? "audio" : "video", saved, !STORE && !IS_MAC);
     const requested = s.playWhenReady === ep.id;
     set({
-      current: ep, bufferedUntil: 0, time: ep.progress || 0, length: ep.duration || 0, playing: false,
+      current, bufferedUntil: 0, time: ep.progress || 0, length: ep.duration || 0, playing: false,
       player: s.player?.episodeId === ep.id ? s.player : null,
       playWhenReady: requested ? ep.id : null, loadingSince: requested ? s.loadingSince : null,
     });
+    saveLocalCheckpoint(ep.id, ep.progress || 0, true);
     // Each show keeps the speed last chosen for it.
     const rate = ep.showId !== "single" ? s.settings.showRates?.[ep.showId] : undefined;
     if (rate && rate !== s.settings.playbackRate) {

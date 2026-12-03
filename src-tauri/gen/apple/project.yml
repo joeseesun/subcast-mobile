@@ -45,6 +45,23 @@ targets:
       path: subcast-mobile_iOS/Info.plist
       properties:
         LSRequiresIPhoneOS: true
+        CFBundleURLTypes:
+          - CFBundleURLName: ai.qiaomu.subcast.mobile
+            CFBundleURLSchemes: [subcast]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: OPML Subscription File
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [org.opml.opml, public.xml]
+          - CFBundleTypeName: Subscription Export File
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.comma-separated-values-text, public.json]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.opml.opml
+            UTTypeDescription: OPML Subscription List
+            UTTypeConformsTo: [public.xml, public.text]
+            UTTypeTagSpecification:
+              public.filename-extension: [opml]
+              public.mime-type: [text/x-opml, application/xml]
         NSUbiquitousContainers:
           iCloud.ai.qiaomu.subcast:
             NSUbiquitousContainerIsDocumentScopePublic: true
@@ -69,8 +86,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 1.0.0
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: 1.0.1
+        CFBundleVersion: "15"
     entitlements:
       path: subcast-mobile_iOS/subcast-mobile_iOS.entitlements
     scheme:

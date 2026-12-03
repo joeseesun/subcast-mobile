@@ -18,6 +18,14 @@ struct SavePhotoArgs: Decodable {
   let title: String?
 }
 
+struct AppearanceArgs: Decodable {
+  let mode: String
+}
+
+struct ReadTextFileArgs: Decodable {
+  let url: String
+}
+
 struct SavePhotoResultPayload: Encodable {
   let saved: Bool
 }
@@ -41,6 +49,7 @@ struct RenderSpeechArgs: Decodable {
 }
 
 struct NowPlayingArgs: Decodable {
+  let episodeId: String?
   let title: String
   let artist: String?
   let artwork: String?
@@ -48,6 +57,8 @@ struct NowPlayingArgs: Decodable {
   let position: Double?
   let rate: Double?
   let playing: Bool
+  let skipForward: Double?
+  let skipBackward: Double?
 }
 
 /// Background audio, lock-screen controls and the share sheet for SubCast's web view.
@@ -55,6 +66,9 @@ class MobilePlugin: Plugin {
   private var artworkURL: String?
   private var artwork: MPMediaItemArtwork?
   private var commandsReady = false
+  private var skipForwardInterval: Double = 30
+  private var skipBackwardInterval: Double = 15
+  private var currentRate: Double = 1
   private var interruptions: [NSObjectProtocol] = []
   private var viewportObservers: [NSObjectProtocol] = []
   private weak var podcastWebView: WKWebView?
@@ -68,8 +82,38 @@ class MobilePlugin: Plugin {
       : UIColor(red: 250 / 255, green: 247 / 255, blue: 241 / 255, alpha: 1)
   }
 
+  private func applyInterfaceStyle(_ mode: String) {
+    let style: UIUserInterfaceStyle
+    switch mode {
+    case "dark": style = .dark
+    case "light": style = .light
+    default: style = .unspecified
+    }
+    let apply = {
+      for scene in UIApplication.shared.connectedScenes {
+        guard let windowScene = scene as? UIWindowScene else { continue }
+        for window in windowScene.windows {
+          window.overrideUserInterfaceStyle = style
+        }
+      }
+      self.manager.viewController?.overrideUserInterfaceStyle = style
+      if let webview = self.podcastWebView {
+        self.configureViewport(for: webview)
+      }
+    }
+    if Thread.isMainThread {
+      apply()
+    } else {
+      DispatchQueue.main.async(execute: apply)
+    }
+  }
+
   private func configureViewport(for webview: WKWebView) {
     let apply = {
+      let savedMode = UserDefaults.standard.string(forKey: "subcast.theme") ?? "auto"
+      let style: UIUserInterfaceStyle = savedMode == "dark" ? .dark : savedMode == "light" ? .light : .unspecified
+      self.manager.viewController?.overrideUserInterfaceStyle = style
+      webview.window?.overrideUserInterfaceStyle = style
       let scrollView = webview.scrollView
       scrollView.contentInsetAdjustmentBehavior = .never
       scrollView.automaticallyAdjustsScrollIndicatorInsets = false
@@ -153,13 +197,15 @@ class MobilePlugin: Plugin {
     }
     if interruptions.isEmpty {
       interruptions.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+        guard let self, !self.podcast.hasActivePlayer, !self.podcastYouTube.isActive else { return }
         if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue {
-          self?.trigger("remote", data: ["action": "interruption"])
+          self.trigger("remote", data: ["action": "interruption"])
         }
       })
       interruptions.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+        guard let self, !self.podcast.hasActivePlayer, !self.podcastYouTube.isActive else { return }
         if (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-          self?.trigger("remote", data: ["action": "interruption"])
+          self.trigger("remote", data: ["action": "interruption"])
         }
       })
     }
@@ -172,6 +218,7 @@ class MobilePlugin: Plugin {
 
   private let podcast = PodcastAudio()
   private let podcastVideo = PodcastVideoSurface()
+  private let podcastYouTube = PodcastInlineYouTube()
   private var glassDock: AnyObject?
   private var textFilePicker: TextFilePicker?
 
@@ -193,6 +240,9 @@ class MobilePlugin: Plugin {
     let command = try invoke.parseArgs(PodcastCommand.self)
     DispatchQueue.main.async {
       switch command.action {
+      case "checkpoint":
+        invoke.resolve(self.podcast.readCheckpoint())
+        return
       case "present-embed":
         guard let host = self.manager.viewController, host.presentedViewController == nil,
               host.viewIfLoaded?.window != nil, let id = command.youtubeID, let labels = command.youtubeLabels,
@@ -218,12 +268,76 @@ class MobilePlugin: Plugin {
           invoke.reject("Full-screen video is unavailable")
           return
         }
+      case "embed-prepare":
+        self.podcastVideo.stop()
+        self.podcast.reset()
+        guard let id = command.youtubeID, let webView = self.podcastWebView,
+              let root = self.manager.viewController?.view else {
+          invoke.reject("Inline YouTube is unavailable")
+          return
+        }
+        self.podcastYouTube.onEvent = { [weak self] data in
+          self?.trigger("podcast", data: data)
+        }
+        self.podcastYouTube.prepare(
+          session: command.session,
+          episodeId: command.episodeId,
+          videoID: id,
+          startTime: command.value ?? 0,
+          rate: command.rate ?? 1,
+          autoplay: command.autoplay == true,
+          initialLayout: command.layout,
+          cues: command.cues ?? [],
+          webView: webView,
+          host: root
+        )
+      case "embed-layout":
+        if self.podcastYouTube.session == command.session, let layout = command.layout {
+          self.podcastYouTube.update(layout)
+        }
+      case "embed-cues":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.setCues(command.cues ?? [])
+        }
+      case "embed-play":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.play(revision: command.revision)
+        }
+      case "embed-pause":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.pause(revision: command.revision)
+        }
+      case "embed-seek":
+        if self.podcastYouTube.session == command.session, let value = command.value {
+          self.podcastYouTube.seek(to: value, revision: command.revision)
+        }
+      case "embed-rate":
+        if self.podcastYouTube.session == command.session, let rate = command.rate {
+          self.podcastYouTube.setRate(rate)
+        }
+      case "embed-mute":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.setMuted((command.value ?? 0) > 0.5)
+        }
+      case "embed-fullscreen":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.setFullscreen((command.value ?? 1) > 0.5)
+        }
+      case "embed-dispose":
+        if self.podcastYouTube.session == command.session {
+          self.podcastYouTube.stop()
+        }
       default:
         if command.action == "prepare" || command.action == "reset" || (command.action == "dispose" && self.podcast.session == command.session) {
           self.podcastVideo.stop()
+          self.podcastYouTube.stop()
         }
         self.podcastVideo.didReturnInline = { [weak self] in self?.podcast.returnedToInlineVideo() }
+        self.podcastVideo.didDetachForBackground = { [weak self] in self?.podcast.detachedVideoForBackground() }
         self.podcast.isSystemVideoFullscreen = { [weak self] in self?.podcastVideo.isFullscreen ?? false }
+        self.podcast.onNowPlayingRefresh = { [weak self] playing, position in
+          self?.updateNowPlayingTransport(playing: playing, position: position)
+        }
         self.podcast.notify = { [weak self] data in
           if let playing = data["playing"] as? Bool, let waiting = data["waiting"] as? Bool {
             self?.podcastVideo.setTransport(playing: playing, waiting: waiting)
@@ -283,6 +397,14 @@ class MobilePlugin: Plugin {
     }
   }
 
+  @objc public func setAppearance(_ invoke: Invoke) {
+    let args = try? invoke.parseArgs(AppearanceArgs.self)
+    let mode = args?.mode ?? "auto"
+    UserDefaults.standard.set(mode, forKey: "subcast.theme")
+    applyInterfaceStyle(mode)
+    invoke.resolve()
+  }
+
   @objc public func icloudStatus(_ invoke: Invoke) {
     DispatchQueue.global(qos: .userInitiated).async {
       invoke.resolve(ICloudSync.shared.status())
@@ -338,25 +460,108 @@ class MobilePlugin: Plugin {
     }
   }
 
+  private func updateNowPlayingTransport(playing: Bool, position: Double) {
+    guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, position)
+    info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? currentRate : 0
+    info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = currentRate
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    if #available(iOS 13.0, *) {
+      MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+    }
+  }
+
   private func setUpCommands() {
     if commandsReady { return }
     commandsReady = true
+    UIApplication.shared.beginReceivingRemoteControlEvents()
     let center = MPRemoteCommandCenter.shared()
+    let onMain: (@escaping () -> Void) -> Void = { work in
+      if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
     let send: (String, Double?) -> Void = { [weak self] action, position in
       var data: JSObject = ["action": action]
       if let p = position { data["position"] = p }
       self?.trigger("remote", data: data)
     }
-    center.playCommand.addTarget { _ in send("play", nil); return .success }
-    center.pauseCommand.addTarget { _ in send("pause", nil); return .success }
-    center.togglePlayPauseCommand.addTarget { _ in send("toggle", nil); return .success }
-    center.skipForwardCommand.preferredIntervals = [30]
-    center.skipForwardCommand.addTarget { _ in send("forward", nil); return .success }
-    center.skipBackwardCommand.preferredIntervals = [15]
-    center.skipBackwardCommand.addTarget { _ in send("back", nil); return .success }
-    center.changePlaybackPositionCommand.addTarget { event in
+    center.playCommand.isEnabled = true
+    center.playCommand.addTarget { [weak self] _ in
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativePlay() }
+        else {
+          let session = AVAudioSession.sharedInstance()
+          try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+          try? session.setActive(true)
+          send("play", nil)
+        }
+      }
+      return .success
+    }
+    center.pauseCommand.isEnabled = true
+    center.pauseCommand.addTarget { [weak self] _ in
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativePause() }
+        else { send("pause", nil) }
+      }
+      return .success
+    }
+    center.togglePlayPauseCommand.isEnabled = true
+    center.togglePlayPauseCommand.addTarget { [weak self] _ in
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativeToggle() }
+        else {
+          let session = AVAudioSession.sharedInstance()
+          try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+          try? session.setActive(true)
+          send("toggle", nil)
+        }
+      }
+      return .success
+    }
+    center.skipForwardCommand.isEnabled = true
+    center.skipForwardCommand.preferredIntervals = [NSNumber(value: skipForwardInterval)]
+    center.skipForwardCommand.addTarget { [weak self] event in
+      let interval = (event as? MPSkipIntervalCommandEvent)?.interval
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativeSkip(by: interval ?? self.skipForwardInterval) }
+        else { send("forward", nil) }
+      }
+      return .success
+    }
+    center.skipBackwardCommand.isEnabled = true
+    center.skipBackwardCommand.preferredIntervals = [NSNumber(value: skipBackwardInterval)]
+    center.skipBackwardCommand.addTarget { [weak self] event in
+      let interval = (event as? MPSkipIntervalCommandEvent)?.interval
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativeSkip(by: -(interval ?? self.skipBackwardInterval)) }
+        else { send("back", nil) }
+      }
+      return .success
+    }
+    center.changePlaybackPositionCommand.isEnabled = true
+    center.changePlaybackPositionCommand.addTarget { [weak self] event in
       guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-      send("seek", e.positionTime)
+      onMain {
+        guard let self else { return }
+        if self.podcast.hasActivePlayer { self.podcast.nativeSeek(to: e.positionTime) }
+        else { send("seek", e.positionTime) }
+      }
+      return .success
+    }
+    center.bookmarkCommand.isEnabled = true
+    center.bookmarkCommand.localizedTitle = "抓金句"
+    center.bookmarkCommand.localizedShortTitle = "金句"
+    center.bookmarkCommand.addTarget { [weak self] _ in
+      onMain {
+        guard let self else { return }
+        let pos = self.podcast.hasActivePlayer ? self.podcast.currentTimeSeconds : nil
+        send("snip", pos)
+      }
       return .success
     }
     center.nextTrackCommand.isEnabled = false
@@ -366,19 +571,44 @@ class MobilePlugin: Plugin {
   @objc public func nowPlaying(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(NowPlayingArgs.self)
     DispatchQueue.main.async {
+      if self.podcastYouTube.isActive && (args.episodeId == nil || args.episodeId == self.podcastYouTube.episodeId) {
+        invoke.resolve()
+        return
+      }
+      let sameEpisode = args.episodeId == nil || args.episodeId == self.podcast.currentEpisodeId
+      let useNative = self.podcast.hasActivePlayer && sameEpisode
+      let effectivePlaying = useNative ? self.podcast.isPlayingOrWantsPlay : args.playing
+      let effectivePosition = useNative ? self.podcast.currentTimeSeconds : (args.position ?? 0)
+      if let forward = args.skipForward, forward > 0, forward != self.skipForwardInterval {
+        self.skipForwardInterval = forward
+        if self.commandsReady {
+          MPRemoteCommandCenter.shared().skipForwardCommand.preferredIntervals = [NSNumber(value: forward)]
+        }
+      }
+      if let backward = args.skipBackward, backward > 0, backward != self.skipBackwardInterval {
+        self.skipBackwardInterval = backward
+        if self.commandsReady {
+          MPRemoteCommandCenter.shared().skipBackwardCommand.preferredIntervals = [NSNumber(value: backward)]
+        }
+      }
+      if let rate = args.rate, rate > 0 { self.currentRate = rate }
       self.setUpCommands()
-      if args.playing { try? AVAudioSession.sharedInstance().setActive(true) }
+      if effectivePlaying {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [])
+        try? session.setActive(true)
+      }
       var info: [String: Any] = [
         MPMediaItemPropertyTitle: args.title,
-        MPNowPlayingInfoPropertyElapsedPlaybackTime: args.position ?? 0,
-        MPNowPlayingInfoPropertyPlaybackRate: args.playing ? (args.rate ?? 1) : 0,
+        MPNowPlayingInfoPropertyElapsedPlaybackTime: effectivePosition,
+        MPNowPlayingInfoPropertyPlaybackRate: effectivePlaying ? (args.rate ?? 1) : 0,
         MPNowPlayingInfoPropertyDefaultPlaybackRate: args.rate ?? 1,
       ]
       if let a = args.artist { info[MPMediaItemPropertyArtist] = a }
       if let d = args.duration, d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
       if let art = self.artwork, self.artworkURL == args.artwork { info[MPMediaItemPropertyArtwork] = art }
       MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-      if #available(iOS 13.0, *) { MPNowPlayingInfoCenter.default().playbackState = args.playing ? .playing : .paused }
+      if #available(iOS 13.0, *) { MPNowPlayingInfoCenter.default().playbackState = effectivePlaying ? .playing : .paused }
       if let url = args.artwork, url != self.artworkURL { self.loadArtwork(url) }
     }
     invoke.resolve()
@@ -575,6 +805,43 @@ class MobilePlugin: Plugin {
       picker.present(from: presenter)
     }
   }
+
+  @objc public func readTextFile(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(ReadTextFileArgs.self)
+    let raw = args.url.trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetURL = URL(string: raw) ?? URL(fileURLWithPath: raw)
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        let payload = try TextFilePicker.readPayload(from: targetURL)
+        invoke.resolve(payload)
+      } catch {
+        invoke.reject(error.localizedDescription)
+      }
+    }
+  }
+
+  @objc public func detectClipboardUrl(_ invoke: Invoke) {
+    if #available(iOS 16.0, *) {
+      UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { result in
+        switch result {
+        case .success(let patterns):
+          invoke.resolve(patterns.contains(.probableWebURL))
+        case .failure:
+          invoke.resolve(false)
+        }
+      }
+    } else {
+      DispatchQueue.main.async {
+        invoke.resolve(UIPasteboard.general.hasURLs)
+      }
+    }
+  }
+
+  @objc public func readClipboardText(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      invoke.resolve(UIPasteboard.general.string)
+    }
+  }
 }
 
 private enum PickTextFileError: LocalizedError {
@@ -615,24 +882,26 @@ private final class TextFilePicker: NSObject, UIDocumentPickerDelegate, UIAdapti
       complete(.success(nil))
       return
     }
+    do {
+      complete(.success(try Self.readPayload(from: url)))
+    } catch {
+      complete(.failure(error))
+    }
+  }
+
+  static func readPayload(from url: URL) throws -> PickedTextFilePayload {
     let accessed = url.startAccessingSecurityScopedResource()
     defer {
       if accessed { url.stopAccessingSecurityScopedResource() }
     }
-    do {
-      let data = try readCoordinatedData(from: url)
-      if data.count > 20 * 1024 * 1024 {
-        complete(.failure(PickTextFileError.tooLarge))
-        return
-      }
-      guard let content = decodeText(data) else {
-        complete(.failure(PickTextFileError.unreadableEncoding))
-        return
-      }
-      complete(.success(PickedTextFilePayload(name: url.lastPathComponent, content: content)))
-    } catch {
-      complete(.failure(error))
+    let data = try readCoordinatedData(from: url)
+    if data.count > 20 * 1024 * 1024 {
+      throw PickTextFileError.tooLarge
     }
+    guard let content = decodeText(data) else {
+      throw PickTextFileError.unreadableEncoding
+    }
+    return PickedTextFilePayload(name: url.lastPathComponent, content: content)
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -643,7 +912,7 @@ private final class TextFilePicker: NSObject, UIDocumentPickerDelegate, UIAdapti
     complete(.success(nil))
   }
 
-  private func readCoordinatedData(from url: URL) throws -> Data {
+  private static func readCoordinatedData(from url: URL) throws -> Data {
     var readError: NSError?
     var fileData: Data?
     var innerError: Error?
@@ -660,7 +929,7 @@ private final class TextFilePicker: NSObject, UIDocumentPickerDelegate, UIAdapti
     return fileData ?? Data()
   }
 
-  private func decodeText(_ data: Data) -> String? {
+  private static func decodeText(_ data: Data) -> String? {
     if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
     if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
     let gb18030 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))

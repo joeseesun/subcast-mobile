@@ -1,17 +1,18 @@
-// Cross-device sync state & auto-sync scheduler for iCloud Drive and WebDAV.
+// Cross-device sync state & auto-sync scheduler for E2EE Cloud Sync, iCloud Drive, and WebDAV.
+import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { api, errorText, setBlobMutatedHook, type BackendSyncSummary, type SyncReport, type SyncStatus } from "./api";
-import { setLang, t, tr } from "./i18n";
+import { api, errorText, setBlobMutatedHook, setKeyMutatedHook, type BackendSyncSummary, type SyncReport, type SyncStatus } from "./api";
+import { IS_MAC, setLang, t, tr } from "./i18n";
 import { loadFavorites } from "./library";
 import { loadNotes } from "./notes";
 import { loadSettings } from "./settings";
-import { useStore } from "../store";
+import { setSettingsMutatedHook, useStore } from "../store";
 
 interface SyncState {
-  busy: "icloud" | "webdav" | "all" | null;
+  busy: "cloud" | "icloud" | "webdav" | "all" | null;
   status: SyncStatus | null;
   refreshStatus: () => Promise<SyncStatus | null>;
-  run: (target?: "icloud" | "webdav", opts?: { quiet?: boolean }) => Promise<SyncReport | null>;
+  run: (target?: "cloud" | "icloud" | "webdav", opts?: { quiet?: boolean }) => Promise<SyncReport | null>;
 }
 
 const SYNCED_BLOBS = new Set([
@@ -22,6 +23,8 @@ const SYNCED_BLOBS = new Set([
   "article",
   "chat",
   "chat-archive",
+  "ai-chapters",
+  "ai-quotes",
   "highlights",
   "notes-zh",
   "favorites",
@@ -33,11 +36,14 @@ let lastAutoRun = 0;
 
 function anyEnabled(): boolean {
   const s = useStore.getState().settings.sync;
-  return !!(s?.icloudEnabled || s?.webdavEnabled);
+  return !!(s?.cloudEnabled || (IS_MAC && s?.icloudEnabled) || s?.webdavEnabled);
 }
 
 function summarizeReport(report: SyncReport): { text: string; hasError: boolean } {
-  const errs = report.results.filter((r) => r.error).map((r) => `${r.backend === "icloud" ? "iCloud" : "WebDAV"}：${tr(r.error!)}`);
+  const errs = report.results.filter((r) => r.error).map((r) => {
+    const label = r.backend === "cloud" ? t("云同步") : r.backend === "icloud" ? "iCloud" : "WebDAV";
+    return `${label}：${tr(r.error!)}`;
+  });
   if (errs.length && errs.length === report.results.length) {
     return { text: errs[0], hasError: true };
   }
@@ -45,11 +51,13 @@ function summarizeReport(report: SyncReport): { text: string; hasError: boolean 
   const removed = report.results.reduce((n, r) => n + r.removedShows, 0);
   const eps = report.results.reduce((n, r) => n + r.updatedEpisodes, 0);
   const content = report.results.reduce((n, r) => n + (r.updatedContent ?? 0), 0);
+  const ai = report.results.reduce((n, r) => n + (r.updatedAi ?? 0), 0);
   const parts: string[] = [];
   if (added > 0) parts.push(t("新增 {n} 个订阅", { n: added }));
   if (removed > 0) parts.push(t("移除 {n} 个订阅", { n: removed }));
   if (eps > 0) parts.push(t("更新 {n} 集进度", { n: eps }));
   if (content > 0) parts.push(t("更新 {n} 集导读/问答", { n: content }));
+  if (ai > 0) parts.push(t("更新 {n} 项 AI 配置与密钥", { n: ai }));
   if (errs.length) {
     return { text: t("部分同步失败：{err}", { err: errs[0] }), hasError: true };
   }
@@ -81,10 +89,11 @@ export const useSyncState = create<SyncState>((set, get) => ({
         const fresh = await loadSettings();
         setLang(fresh.uiLang);
         useStore.setState({ settings: fresh });
+        window.dispatchEvent(new Event("subcast-keys-changed"));
       }
       if (report.blobsChanged) {
-        void loadFavorites();
-        void loadNotes();
+        await Promise.all([loadFavorites(), loadNotes()]);
+        window.dispatchEvent(new Event("subcast-sync-applied"));
       }
       const anyEp = report.results.some((r: BackendSyncSummary) => r.updatedEpisodes > 0);
       if (report.showsChanged || anyEp) {
@@ -111,7 +120,7 @@ export const useSyncState = create<SyncState>((set, get) => ({
   },
 }));
 
-/** Schedules a quiet background sync after local subscription or content edits. */
+/** Schedules a quiet background sync after local subscription, alias, or content edits. */
 export function scheduleAutoSync(delayMs = 2000) {
   const s = useStore.getState().settings.sync;
   if (!s?.autoSync || !anyEnabled()) return;
@@ -123,6 +132,17 @@ export function scheduleAutoSync(delayMs = 2000) {
   }, delayMs);
 }
 
+/** Immediately runs any pending debounced sync before the OS suspends the WebView. */
+export function flushPendingAutoSync() {
+  if (!autoTimer) return;
+  window.clearTimeout(autoTimer);
+  autoTimer = 0;
+  const s = useStore.getState().settings.sync;
+  if (!s?.autoSync || !anyEnabled()) return;
+  lastAutoRun = Date.now();
+  void useSyncState.getState().run(undefined, { quiet: true });
+}
+
 /** Runs a quiet background sync if auto-sync is enabled and `minIntervalMs` has elapsed. */
 export function autoSyncIfDue(minIntervalMs = 2 * 60_000) {
   const s = useStore.getState().settings.sync;
@@ -132,9 +152,31 @@ export function autoSyncIfDue(minIntervalMs = 2 * 60_000) {
   void useSyncState.getState().run(undefined, { quiet: true });
 }
 
+const AI_PATCH_KEYS = new Set([
+  "providers",
+  "chatProvider",
+  "chatModel",
+  "translateProvider",
+  "translateMode",
+  "translateQuality",
+  "modelChosen",
+  "thinkingMode",
+  "chatPrompt",
+  "chatPromptOn",
+  "quickPrompts",
+  "asrEngine",
+  "cloudAsr",
+  "asrLanguage",
+  "ttsEngine",
+  "ttsServices",
+  "ttsRate",
+  "ttsVoice",
+  "ttsResource",
+]);
+
 let autoSyncStarted = false;
 
-/** Initializes auto-sync timers, focus/visibility listeners, and mutation hooks after `useStore` is ready. */
+/** Initializes auto-sync timers, focus/visibility/resume listeners, and mutation hooks after `useStore` is ready. */
 export function startAutoSync() {
   if (autoSyncStarted) return;
   autoSyncStarted = true;
@@ -143,10 +185,26 @@ export function startAutoSync() {
     if (useStore.getState().settings.sync?.syncContent === false) return;
     scheduleAutoSync(4000);
   });
+  setKeyMutatedHook((provider) => {
+    if (provider === "sync.webdav" || provider === "sync.cloud" || provider === "opencode-session") return;
+    if (useStore.getState().settings.sync?.syncAi === false) return;
+    scheduleAutoSync(1500);
+  });
+  setSettingsMutatedHook((patch) => {
+    if ("showAliases" in patch) {
+      scheduleAutoSync(2000);
+      return;
+    }
+    if (useStore.getState().settings.sync?.syncAi === false) return;
+    if (Object.keys(patch).some((k) => AI_PATCH_KEYS.has(k))) scheduleAutoSync(2000);
+  });
   window.setTimeout(() => autoSyncIfDue(0), 2500);
   window.setInterval(() => autoSyncIfDue(15 * 60_000), 15 * 60_000);
   window.addEventListener("focus", () => autoSyncIfDue(2 * 60_000));
+  window.addEventListener("pagehide", flushPendingAutoSync);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) autoSyncIfDue(2 * 60_000);
+    if (document.hidden) flushPendingAutoSync();
+    else autoSyncIfDue(2 * 60_000);
   });
+  void listen("app-resumed", () => autoSyncIfDue(2 * 60_000));
 }

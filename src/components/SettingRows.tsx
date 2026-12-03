@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { Check, ChevronsUpDown, Trash2 } from "lucide-react";
 import { api, errorText } from "../lib/api";
 import { ask } from "../lib/confirm";
-import { t } from "../lib/i18n";
+import { IS_MAC, t } from "../lib/i18n";
 
 export const NO_AUTO = { autoCapitalize: "off", autoCorrect: "off", spellCheck: false } as const;
 
@@ -53,7 +53,13 @@ export function SettingText({ label, value, onCommit, placeholder, type = "text"
 export function KeyField({ account, placeholder }: { account: string; placeholder?: string }) {
   const [key, setKey] = useState("");
   const [has, setHas] = useState(false);
-  useEffect(() => { setKey(""); api.hasApiKey(account).then(setHas).catch(() => setHas(false)); }, [account]);
+  useEffect(() => {
+    setKey("");
+    const refresh = () => api.hasApiKey(account).then(setHas).catch(() => setHas(false));
+    void refresh();
+    window.addEventListener("subcast-keys-changed", refresh);
+    return () => window.removeEventListener("subcast-keys-changed", refresh);
+  }, [account]);
   return <KeyRow key={account} has={has} value={key} onValue={setKey} placeholder={placeholder}
     onSave={async () => { await api.setApiKey(account, key); setHas(!!key.trim()); setKey(""); }}
     onDelete={async () => { await api.setApiKey(account, ""); setHas(false); }} />;
@@ -73,7 +79,7 @@ export function KeyRow({ has, value, onValue, onSave, onDelete, placeholder }: {
   };
   if (has && !editing) {
     return (
-      <div className="key-row key-saved" title={t("存于系统钥匙串")}>
+      <div className="key-row key-saved" aria-label={IS_MAC ? t("已存于系统钥匙串") : t("已存于应用私密存储")}>
         <span className="key-state"><Check size={14} /><span>{t("已保存")}</span><span className="key-dots" aria-hidden>••••••••</span></span>
         <button className="btn sm" onClick={() => setEditing(true)}>{t("更换")}</button>
         <button className="icon-btn" aria-label={t("删除 Key")} onClick={async () => {

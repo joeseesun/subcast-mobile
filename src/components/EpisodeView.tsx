@@ -1,4 +1,5 @@
 import { STORE } from "../lib/edition";
+import { canPlayEpisodeAudio, episodeForPlayback } from "../lib/playbackMode";
 import { BrandGlyph } from "./BrandGlyph";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { selectionFeedback } from "../lib/feedback";
@@ -17,35 +18,45 @@ class PanelBoundary extends Component<{ children: ReactNode }, { error: string |
     ) : this.props.children;
   }
 }
-import { ChevronLeft, ChevronDown, ChevronRight, ListOrdered, Trash2, Check, BookOpen } from "lucide-react";
+import { ALargeSmall, Bookmark, BookOpen, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, ListMusic, ListOrdered, ListPlus, ListStart, Loader2, MessageSquare, MoonStar, Plus, RefreshCw, Share, Trash2, X } from "lucide-react";
+import { SubtitleTuneHost, openSubtitleTune } from "./SubtitleTuneSheet";
+import { LIFT_MAX, LIFT_MIN, setSubLift, subLift } from "../lib/reading";
 import { isNoted, notedKeys, useNotes } from "../lib/notes";
+import { episodePlatformLinks } from "../lib/sourceLinks";
+import { buildEpisodeMarkdown } from "../lib/exportMd";
 import { clearReadingSelection, hasActiveSelection, isHorizontallyScrollable } from "../lib/selection";
 import { LineActions, openLineActions } from "./LineActions";
 import { useLongPress } from "../lib/longPress";
 import { DeepRead } from "./DeepRead";
 import { SkeletonEpisode } from "./Skeleton";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, type Episode } from "../lib/api";
-import { date, duration, notesText } from "../lib/format";
-import { showName } from "../lib/picks";
+import { api, errorText, type Episode } from "../lib/api";
+import { clock, date, duration, notesText } from "../lib/format";
+import { sameFeed, showName, youtubeChannelId } from "../lib/picks";
+import { scheduleAutoSync } from "../lib/sync";
 import { isZh, useZh, useZhParagraphs } from "../lib/zh";
 import { autoTranslate, loadTranscript, useJobs } from "../lib/jobs";
 import { useStore } from "../store";
 import { ArticlePanel, ChatPanel, SummaryPanel } from "./AiPanels";
+import { QuotesPanel } from "./QuotesPanel";
 import { Controls, playSoon, seekEpisode, toggleTheater } from "./Players";
-import { chapterAt, parseChapters, type Chapter } from "../lib/chapters";
+import { chapterAt, generateChaptersForEpisode, loadAiChapters, parseChapters, stopAiChapters, useAiChapters, type Chapter } from "../lib/chapters";
 import { VideoSlot } from "./VideoDock";
-import { bytes, cancelDownload, downloadEpisode, isSaved, removeDownload, useOffline } from "../lib/offline";
-import { toggleFavorite, useLibrary } from "../lib/library";
+import { bytes, cancelDownload, downloadEpisode, removeDownload, useOffline } from "../lib/offline";
+import { addToQueue, playNextInQueue, toggleFavorite, useLibrary } from "../lib/library";
+import { markWatched, useEpisodeWatch } from "../lib/watched";
+import { formatSleepCountdown, useSleepTimer } from "../lib/sleepTimer";
+import { shareText } from "../lib/share";
 import { activeIndex, TranscriptPanel } from "./TranscriptPanel";
 
-type Tab = "transcript" | "deep" | "chat" | "summary" | "notes";
-const TAB_NAMES: Record<Tab, string> = { transcript: tk("字幕"), deep: tk("乔木精读"), chat: tk("AI 问答"), summary: tk("AI 导读"), notes: tk("本集简介") };
+type Tab = "transcript" | "deep" | "summary" | "quotes" | "chat" | "notes";
+const TAB_NAMES: Record<Tab, string> = { transcript: tk("字幕"), deep: tk("乔木精读"), summary: tk("AI 导读"), quotes: tk("AI 金句"), chat: tk("AI 问答"), notes: tk("本集简介") };
 
 /** Splits a subtitle block into reading-sized pieces: at the end of each sentence, at a comma once a piece is
  *  long enough, and between words only when a sentence runs on too long. */
-export function pieces(text: string, cjk: boolean): string[] {
-  const soft = cjk ? 14 : 38, hard = cjk ? 30 : 80;
+export function pieces(text: string, cjk: boolean, compact = false): string[] {
+  const soft = cjk ? (compact ? 12 : 14) : (compact ? 30 : 38);
+  const hard = cjk ? (compact ? 22 : 30) : (compact ? 58 : 80);
   // A "." inside a number ("1.5") doesn't end anything.
   const units = cjk ? text.split(/(?<=[，。！？；：、,!?;]|\.(?!\d))/) : text.split(/(?<=\s)/);
   const out: string[] = [];
@@ -124,8 +135,9 @@ function pieceIndex(ps: string[], progress: number): number {
 function AudioSubtitles({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
-  const time = useStore((s) => s.time);
+  const time = useStore((s) => (s.current?.id === ep.id ? s.time : ep.progress));
   const mode = useStore((s) => s.settings.subtitleMode);
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const showNext = useStore((s) => s.settings.audioNextLine === true);
   const notedLines = useNotes(notedKeys(ep.id));
   if (!transcript) return null;
@@ -135,9 +147,11 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   if (!seg) return null;
   const progress = Math.min(1, Math.max(0, (time - seg.start) / Math.max(0.5, seg.end - seg.start)));
   const cjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
-  const origPs = pieces(seg.text, cjk(seg.text));
+  const origPs = pieces(seg.text, cjk(seg.text), true);
   const zh = items?.[i];
-  const zhPs = zh ? pieces(zh, true) : [];
+  const zhPs = zh ? pieces(zh, true, true) : [];
+  const hasTranslation = !!(items && items.some((x) => !!x));
+  const isBilingual = mode === "bilingual" && hasTranslation;
   const k = pieceIndex(origPs, progress);
   // The translation has its own pieces; the matching one is at the same share of the block.
   const kz = zhPs.length ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9)) : 0;
@@ -146,23 +160,40 @@ function AudioSubtitles({ ep }: { ep: Episode }) {
   const nowLine = { orig: origPs[k], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k] : zhPs[kz]) : undefined };
   const nextLine = k + 1 < origPs.length
     ? { orig: origPs[k + 1], zh: zhPs.length ? (zhPs.length === origPs.length ? zhPs[k + 1] : kz + 1 < zhPs.length ? zhPs[kz + 1] : undefined) : undefined }
-    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text))[0], zh: nextZh ? pieces(nextZh, true)[0] : undefined } : null;
-  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string) => (
-    <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
-      {l.zh && mode !== "original" && <p className="sub-zh">{l.zh}</p>}
-      {(mode !== "translation" || !l.zh) && <p className="sub-orig">{l.orig}</p>}
+    : nextSeg ? { orig: pieces(nextSeg.text, cjk(nextSeg.text), true)[0], zh: nextZh ? pieces(nextZh, true, true)[0] : undefined } : null;
+  const line = (l: { orig: string; zh?: string }, role: "now" | "next", key: string) => {
+    const zhEl = l.zh && mode !== "original" ? <p className="sub-zh">{l.zh}</p> : null;
+    const origEl = (mode !== "translation" || !l.zh) ? <p className="sub-orig">{l.orig}</p> : null;
+    return (
+      <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
+        {origFirst ? <>{origEl}{zhEl}</> : <>{zhEl}{origEl}</>}
+      </div>
+    );
+  };
+  return (
+    <div
+      className={`asub ${isBilingual ? "is-bilingual" : "is-single"} ${showNext ? "has-next" : ""} ${isNoted(notedLines, seg.start) ? "noted" : ""}`}
+      data-i={i}
+      aria-live="off"
+    >
+      {line(nowLine, "now", `${i}-${k}`)}
+      {showNext && (nextLine ? line(nextLine, "next", `${i}-${k}-n`) : <div className="asub-line next" aria-hidden />)}
     </div>
   );
-  return <div className={`asub ${isNoted(notedLines, seg.start) ? "noted" : ""}`} data-i={i} aria-live="off">{line(nowLine, "now", `${i}-${k}`)}{showNext && nextLine && line(nextLine, "next", `${i}-${k}-n`)}</div>;
 }
 
 function SubtitleOverlay({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const items = useJobs((s) => s.translations[ep.id]?.items);
   const mode = useStore((s) => s.settings.subtitleMode);
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
+  const videoCaptions = useStore((s) => s.settings.videoCaptions !== false);
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{ startY: number; startLift: number; boxH: number; lastLift: number; moved: boolean } | null>(null);
+  const lastTapRef = useRef(0);
   // Render only when the words change. The video clock also updates while a cue is on screen.
   const cue = useStore(useShallow(({ time }) => {
-    if (!transcript) return null;
+    if (!transcript || !videoCaptions) return null;
     const i = activeIndex(transcript.segments, time);
     const segment = transcript.segments[i];
     if (!segment || time > segment.end + 1.5) return null;
@@ -173,12 +204,65 @@ function SubtitleOverlay({ ep }: { ep: Episode }) {
       translated: zh && mode !== "original" ? pieceAt(zh, true, progress) : null,
     };
   }));
-  if (!cue) return null;
+  if (!videoCaptions || !cue) return null;
+  const zhEl = cue.translated ? <p className="sub-zh">{cue.translated}</p> : null;
+  const origEl = cue.original ? <p className="sub-orig">{cue.original}</p> : null;
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary) return;
+    e.stopPropagation();
+    const box = e.currentTarget;
+    box.setPointerCapture?.(e.pointerId);
+    const hostH = box.closest(".video")?.getBoundingClientRect().height || 200;
+    const current = subLift(useStore.getState().settings);
+    dragRef.current = { startY: e.clientY, startLift: current, boxH: Math.max(120, hostH), lastLift: current, moved: false };
+  };
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dy = drag.startY - e.clientY;
+    if (!drag.moved && Math.abs(dy) < 4) return;
+    drag.moved = true;
+    setDragging(true);
+    const next = Math.round(Math.min(LIFT_MAX, Math.max(LIFT_MIN, drag.startLift + (dy / drag.boxH) * 100)));
+    drag.lastLift = next;
+    document.documentElement.style.setProperty("--sub-lift", `${next}%`);
+  };
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+    }
+    setDragging(false);
+    if (!drag) return;
+    if (drag.moved && !cancelled) {
+      setSubLift(drag.lastLift);
+      return;
+    }
+    if (!cancelled) {
+      const now = performance.now();
+      if (now - lastTapRef.current < 320) {
+        lastTapRef.current = 0;
+        selectionFeedback();
+        setSubLift(0);
+      } else {
+        lastTapRef.current = now;
+      }
+    }
+  };
+
   return (
     <div className="subtitle-overlay">
-      <div className="sub-box">
-        {cue.translated && <p className="sub-zh">{cue.translated}</p>}
-        {cue.original && <p className="sub-orig">{cue.original}</p>}
+      <div
+        className={`sub-box ${dragging ? "dragging" : ""}`}
+        data-no-swipe
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={(e) => finishDrag(e, false)}
+        onPointerCancel={(e) => finishDrag(e, true)}
+      >
+        {origFirst ? <>{origEl}{zhEl}</> : <>{zhEl}{origEl}</>}
       </div>
     </div>
   );
@@ -188,18 +272,14 @@ export function EpisodeView({ id }: { id: string }) {
   const { load } = useStore(useShallow((s) => ({ load: s.load })));
   const [ep, setEp] = useState<Episode | null>(null);
   const [tab, setTab] = useState<Tab>("transcript");
-  const [startAudio, setStartAudio] = useState(false);
 
   useEffect(() => {
     let active = true;
     api.getEpisode(id).then(async (e) => {
       if (!active || !e) return;
-      const offline = !!e.videoId && !navigator.onLine && isSaved(e.id);
-      setStartAudio(offline || (STORE && IS_MAC && !!e.audioUrl));
       setEp(e);
-      if (e.deep) setTab((t) => (t === "transcript" ? "deep" : t));
       const s = useStore.getState();
-      if (s.current?.id !== e.id && ((!s.playing && !s.loadingSince) || s.playWhenReady === e.id)) load(offline ? { ...e, videoId: undefined } : e);
+      if (s.current?.id !== e.id && ((!s.playing && !s.loadingSince) || s.playWhenReady === e.id)) load(e);
       // A known video can start buffering immediately while the publisher's detail page supplies its audio.
       if (e.transcriptType === "qiaomu" && !e.audioUrl) {
         try {
@@ -213,7 +293,7 @@ export function EpisodeView({ id }: { id: string }) {
       const current = useStore.getState().current;
       if (current?.id === e.id && !current.audioUrl && e.audioUrl) {
         // The store edition switches to the audio that just arrived rather than staying on the video sheet.
-        const toAudio = STORE && IS_MAC && !!current.videoId;
+        const toAudio = STORE && IS_MAC && !!current.videoId && !current.explicitVideo;
         const s = useStore.getState();
         const resume = toAudio && (s.playing || !!s.loadingSince || s.playWhenReady === e.id);
         useStore.setState(toAudio
@@ -226,7 +306,7 @@ export function EpisodeView({ id }: { id: string }) {
   }, [id]);
 
   if (!ep) return <SkeletonEpisode />;
-  return <EpisodeBody ep={ep} tab={tab} setTab={setTab} startAudio={startAudio} />;
+  return <EpisodeBody ep={ep} tab={tab} setTab={setTab} />;
 }
 
 /** Chapter times in show notes ("00:00 开场", "1:02:30") become buttons that seek; links open in the browser. */
@@ -278,19 +358,131 @@ function Notes({ ep, text, defaultOpen = false }: { ep: Episode; text: string; d
     </div>
   );
 }
-/** Save for offline listening; shows progress while saving and the saved state after. */
-function EpisodeActions({ ep, chapterCount, onChapters, close }: { ep: Episode; chapterCount: number; onChapters: () => void; close: () => void }) {
+function srtStamp(t: number) {
+  const ms = Math.max(0, Math.round(t * 1000));
+  const h = Math.floor(ms / 3_600_000), m = Math.floor(ms / 60_000) % 60, s = Math.floor(ms / 1000) % 60, f = ms % 1000;
+  const p = (n: number, w = 2) => String(n).padStart(w, "0");
+  return `${p(h)}:${p(m)}:${p(s)},${p(f, 3)}`;
+}
+
+function exportSubtitleContent(ep: Episode, format: "srt" | "txt" | "md"): { text: string; name: string } | null {
+  const tr = useJobs.getState().transcripts[ep.id];
+  if (!tr?.segments.length) return null;
+  const items = useJobs.getState().translations[ep.id]?.items;
+  const { subtitleMode, subtitleOrder } = useStore.getState().settings;
+  const origFirst = subtitleOrder === "orig-first";
+  const linesFor = (orig: string, zh?: string | null) => {
+    const z = zh?.trim() || "";
+    if (subtitleMode === "original") return [orig];
+    if (subtitleMode === "translation") return z ? [z] : [orig];
+    if (!z) return [orig];
+    return origFirst ? [orig, z] : [z, orig];
+  };
+  let text = "";
+  if (format === "srt") {
+    text = tr.segments.map((seg, i) => `${i + 1}\n${srtStamp(seg.start)} --> ${srtStamp(seg.end)}\n${linesFor(seg.text, items?.[i]).join("\n")}\n`).join("\n");
+  } else if (format === "txt") {
+    text = tr.segments.map((seg, i) => `[${clock(seg.start)}] ${linesFor(seg.text, items?.[i]).join("\n")}`).join("\n\n");
+  } else {
+    const show = ep.showTitle && ep.showId !== "single" ? `\n> ${showName(ep.showTitle)}\n` : "";
+    const body = tr.segments.map((seg, i) => `- **${clock(seg.start)}** ${linesFor(seg.text, items?.[i]).join("  \n  ")}`).join("\n");
+    text = `# ${ep.title}\n${show}\n${body}\n`;
+  }
+  const safe = ep.title.replace(/[/\\:*?"<>|]/g, "_").trim().slice(0, 48) || "subtitles";
+  return { text, name: `${safe}.${format}` };
+}
+
+/** Save for offline listening, queue, watched status, chapters, AI chapters, PKM export, platform comments, and subtitle export. */
+function EpisodeActions({
+  ep, chapterCount, hasOfficialChapters, onChapters, onExport, onPkm, close,
+}: {
+  ep: Episode; chapterCount: number; hasOfficialChapters: boolean;
+  onChapters: () => void; onExport: () => void; onPkm: () => void; close: () => void;
+}) {
   const fav = useLibrary((s) => s.favorites.some((f) => f.id === ep.id));
+  const queued = useLibrary((s) => s.queue.some((q) => q.id === ep.id));
   const saved = useOffline((s) => s.saved[ep.id]);
   const progress = useOffline((s) => s.active[ep.id]);
+  const hasSubs = useJobs((s) => !!s.transcripts[ep.id]?.segments.length);
+  const aiChapBusy = useAiChapters((s) => !!s.progress[ep.id]);
+  const watch = useEpisodeWatch(ep);
+  const done = watch.status === "watched";
+  const playable = !!(ep.audioUrl || ep.videoId || saved);
   const [bookmarkMotion, setBookmarkMotion] = useState(0);
+  const [subscribing, setSubscribing] = useState(false);
+  const [channelFeed, setChannelFeed] = useState<string>();
+  useEffect(() => {
+    if (!ep.videoId || ep.showId !== "single") return;
+    let active = true;
+    void api.getBlob(ep.id, "youtube-channel-feed").then((feed) => {
+      if (active && feed) setChannelFeed(feed);
+    }, (error) => {
+      if (active) useStore.getState().notify(errorText(error));
+    });
+    return () => { active = false; };
+  }, [ep.id, ep.showId, ep.videoId]);
+  const channel = useStore((state) => state.shows.find((show) => show.kind === "youtube" && youtubeChannelId(show.feedUrl)
+    && (show.id === ep.showId || (channelFeed && sameFeed(show.feedUrl, channelFeed)))));
+  const subscribeChannel = async () => {
+    if (!ep.videoId || subscribing) return;
+    const { go, notify, reloadShows } = useStore.getState();
+    if (channel) { close(); go({ kind: "show", id: channel.id }); return; }
+    setSubscribing(true);
+    try {
+      const feed = channelFeed ?? await api.youtubeChannelFeed(ep.videoId);
+      setChannelFeed(feed);
+      const existing = useStore.getState().shows.find((show) => sameFeed(show.feedUrl, feed));
+      const show = existing ?? (await api.addSubscription(feed)).show;
+      if (!show) throw new Error(t("没有在这个页面找到 YouTube 频道"));
+      if (!existing) {
+        await reloadShows();
+        scheduleAutoSync();
+        notify(t("已订阅「{name}」", { name: showName(show.title) }));
+      } else {
+        close();
+        go({ kind: "show", id: show.id });
+      }
+    } catch (error) { notify(errorText(error)); }
+    finally { setSubscribing(false); }
+  };
+  const links = episodePlatformLinks(ep);
   return <MobileSheet title={t("本集操作")} onClose={close}>
+    {playable && <>
+      <button onClick={() => { close(); selectionFeedback(); playNextInQueue(ep); }}><ListStart size={20} />{t("下一首播放")}</button>
+      <button onClick={() => { close(); selectionFeedback(); addToQueue(ep); }}><ListPlus size={20} />{queued ? t("已在播放列表中") : t("加入播放列表")}{queued && <Check className="row-check" />}</button>
+    </>}
+    <button onClick={() => {
+      close();
+      selectionFeedback();
+      void markWatched(ep, !done);
+      useStore.getState().notify(done ? t("已标为未听") : t("已标为已听"));
+    }}><CheckCheck size={20} />{done ? t("标为未听") : t("标为已听")}</button>
     <button className="favorite-row" aria-pressed={fav} onClick={() => {
       toggleFavorite(ep, false);
       setBookmarkMotion((n) => n + 1);
       selectionFeedback();
     }}><span key={bookmarkMotion} className={bookmarkMotion && fav ? "bookmark-placed" : undefined}><BrandGlyph name="saved" /></span>{fav ? t("取消收藏") : t("收藏这一集")}{fav && <Check className="row-check" />}</button>
+    {ep.videoId && <button type="button" disabled={subscribing} aria-busy={subscribing} onClick={() => void subscribeChannel()}>
+      {subscribing ? <Loader2 size={20} className="spin" aria-hidden /> : channel ? <Check size={20} aria-hidden /> : <Plus size={20} aria-hidden />}
+      {channel ? t("已订阅 · 查看") : t("订阅发布频道")}
+    </button>}
     {chapterCount > 0 && <button onClick={() => { close(); onChapters(); }}><ListOrdered size={20} />{t("章节")}<small>{chapterCount}</small></button>}
+    {!hasOfficialChapters && hasSubs && (
+      <button disabled={aiChapBusy} onClick={() => { close(); void generateChaptersForEpisode(ep); }}>
+        {aiChapBusy ? <Loader2 size={20} className="spin" /> : <ListOrdered size={20} />}
+        {chapterCount > 0 ? t("重新 AI 分章") : t("AI 生成章节")}
+      </button>
+    )}
+    <button onClick={() => { close(); onPkm(); }}><FileText size={20} />{t("导出知识笔记")}</button>
+    {ep.videoId && <button onClick={() => { close(); selectionFeedback(); openSubtitleTune(true); }}><ALargeSmall size={20} />{t("视频字幕样式与位置")}</button>}
+    {hasSubs && <button onClick={() => { close(); onExport(); }}><Share size={20} />{t("导出字幕")}</button>}
+    {links.map((l) => (
+      <button key={l.url} onClick={() => { close(); void openUrl(l.url); }}>
+        {l.kind === "web" ? <ExternalLink size={20} /> : <MessageSquare size={20} />}
+        <span>{l.label}</span>
+        <small>{l.sub}</small>
+      </button>
+    ))}
     {saved ? <>
       <button onClick={() => { close(); useStore.getState().go({ kind: "downloads" }); }}><BrandGlyph name="cache" />{t("管理离线音频")}<small>{bytes(saved.bytes)}</small></button>
       <button className="destructive" onClick={async () => { close(); if (await ask({ title: t("清理这一集的离线音频？"), ok: t("清理"), danger: true })) void removeDownload(ep.id); }}><Trash2 />{saved.cached ? t("清理缓存") : t("删除下载")}</button>
@@ -303,7 +495,7 @@ function EpisodeActions({ ep, chapterCount, onChapters, close }: { ep: Episode; 
 const chapterClock = (s: number) => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = Math.floor(s % 60); return h ? `${h}:${String(m).padStart(2, "0")}:${String(x).padStart(2, "0")}` : `${m}:${String(x).padStart(2, "0")}`; };
 const chapterTitle = (c: Chapter) => c.title || t("开场");
 
-function ChapterSheet({ ep, chapters, onClose }: { ep: Episode; chapters: Chapter[]; onClose: () => void }) {
+function ChapterSheet({ ep, chapters, canRegenerate, onRegenerate, onClose }: { ep: Episode; chapters: Chapter[]; canRegenerate?: boolean; onRegenerate?: () => void; onClose: () => void }) {
   const { now, totalLen, playing } = useStore(useShallow((s) => ({
     now: s.current?.id === ep.id ? s.time : ep.progress,
     totalLen: s.current?.id === ep.id && s.length > 0 ? s.length : ep.duration ?? 0,
@@ -330,6 +522,12 @@ function ChapterSheet({ ep, chapters, onClose }: { ep: Episode; chapters: Chapte
         </button>
       );
     })}
+    {canRegenerate && onRegenerate && (
+      <button type="button" className="chapter-regen-row" onClick={() => { onClose(); onRegenerate(); }}>
+        <RefreshCw size={16} aria-hidden />
+        <span>{t("重新 AI 分章")}</span>
+      </button>
+    )}
   </MobileSheet>;
 }
 
@@ -338,7 +536,7 @@ function ReaderProgress() {
   return <span className="reader-progress" aria-hidden><i style={{ width: `${pct}%` }} /></span>;
 }
 
-function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; setTab: (t: Tab) => void; startAudio: boolean }) {
+function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: Tab) => void }) {
   // Feeds sometimes mark a deep-read that isn't there: then the tab goes away.
   const [noDeep, setNoDeep] = useState<string | null>(null);
   const { current, load } = useStore(useShallow((s) => ({ current: s.current, load: s.load })));
@@ -350,7 +548,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   const [draft, setDraft] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [videoRecovery, setVideoRecovery] = useState(false);
-  const reading = tab === "summary" || tab === "chat" || tab === "deep";
+  const reading = tab === "summary" || tab === "quotes" || tab === "chat" || tab === "deep";
   const showingRecovery = isCurrent && !!current.videoId && videoRecovery;
   // Reading the transcript of an audio episode: once the list scrolls, the player folds into one row.
   const [scrolled, setScrolled] = useState(false);
@@ -366,11 +564,21 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     window.addEventListener("subcast-ask-selection", askSelection);
     return () => window.removeEventListener("subcast-ask-selection", askSelection);
   }, [ep.id, setTab]);
-  const [sheet, setSheet] = useState<"actions" | "media" | "chapters" | null>(null);
-  const chapters = useMemo(() => parseChapters(ep.notes, ep.duration), [ep.notes, ep.duration]);
+  const [sheet, setSheet] = useState<"actions" | "media" | "chapters" | "export" | "pkm" | null>(null);
+  const queueCount = useLibrary((s) => s.queue.length);
+  const { sleepMode, sleepRemaining } = useSleepTimer(useShallow((s) => ({ sleepMode: s.mode, sleepRemaining: s.remainingSec })));
+  const officialChapters = useMemo(() => parseChapters(ep.notes, ep.duration), [ep.notes, ep.duration]);
+  const aiChapters = useAiChapters((s) => s.byId[ep.id]);
+  const aiChapProgress = useAiChapters((s) => s.progress[ep.id]);
+  const aiChapErr = useAiChapters((s) => s.errors[ep.id]);
+  useEffect(() => { if (!officialChapters.length) void loadAiChapters(ep.id); }, [ep.id, officialChapters.length]);
+  const chapters = officialChapters.length ? officialChapters : (aiChapters ?? []);
+  const fav = useLibrary((s) => s.favorites.some((f) => f.id === ep.id));
+  const [favMotion, setFavMotion] = useState(0);
   // Translate foreign-language subtitles whichever tab is open: the video's subtitles need the Chinese too.
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const mode = useStore((s) => s.settings.subtitleMode);
+  const audioCaptions = useStore((s) => s.settings.audioCaptions !== false);
   useEffect(() => { if (transcript) autoTranslate(ep); }, [transcript, mode]);
   // rss.qiaomu.ai channels only carry a ~300-character summary; fetch the full notes once (YouTube or 小宇宙).
   const [fullNotes, setFullNotes] = useState<string | null>(null);
@@ -380,10 +588,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     if (short && (ep.videoId || ep.link?.includes("xiaoyuzhoufm.com/episode/"))) void api.fullNotes(ep.id).then((n) => n && setFullNotes(n)).catch(() => {});
   }, [ep.id]);
   const notes = notesText(fullNotes ?? ep.notes);
-  // Video first; the audio file is the fallback (and a choice, for listening without the picture).
-  const audioMode = isCurrent ? !current.videoId : startAudio;
   const saved = useOffline((s) => !!s.saved[ep.id]);
-  const both = !!ep.videoId && (!!ep.audioUrl || saved);
+  const preferAudio = useStore((s) => s.settings.audioOnlyByDefault);
+  const both = !!ep.videoId && canPlayEpisodeAudio(ep, saved, !STORE && !IS_MAC);
+  const audioMode = isCurrent ? !current.videoId
+    : !ep.videoId || (both && (preferAudio || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl)));
   const showVideo = !!ep.videoId && !audioMode;
   // Only the reader's own drag folds the player; the transcript following playback scrolls by itself and must not.
   const onListDrag = (e: React.TouchEvent<HTMLElement>) => {
@@ -404,14 +613,14 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     return () => { landscape.removeEventListener("change", apply); if (useStore.getState().theater) toggleTheater(false); };
   }, [showVideo, isCurrent]);
   const startPlayback = () => {
-    if (!isCurrent) load(audioMode ? { ...ep, videoId: undefined } : ep);
+    if (!isCurrent) load(ep);
     playSoon(ep.id);
   };
   const switchTo = (audio: boolean) => {
     const s = useStore.getState();
     const time = isCurrent ? s.time : ep.progress;
     const resume = isCurrent && (s.playing || !!s.loadingSince || s.playWhenReady === ep.id);
-    s.set({ current: { ...ep, videoId: audio ? undefined : ep.videoId, progress: time }, time,
+    s.set({ current: episodeForPlayback({ ...ep, progress: time }, audio ? "audio" : "video", saved, !STORE && !IS_MAC, true), time,
       bufferedUntil: 0, length: isCurrent ? s.length : ep.duration || 0, player: null, playing: false,
       playWhenReady: resume ? ep.id : null, loadingSince: resume ? Date.now() : null });
   };
@@ -423,7 +632,7 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
 
   const tabs: [Tab, string][] = [["transcript", t("字幕")]];
   tabs.push(["deep", t("精读")]);
-  tabs.push(["summary", t("导读")], ["chat", t("问答")]);
+  tabs.push(["summary", t("导读")], ["quotes", t("金句")], ["chat", t("问答")]);
   const mediaOptions = [
     { id: "video", title: t("视频"), glyph: "film", symbol: "film", selected: !audioMode },
     { id: "audio", title: t("仅音频"), glyph: "sound", symbol: "waveform", selected: audioMode },
@@ -437,6 +646,17 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
   const modeButton = both && <button className="media-mode" aria-label={t("切换播放方式")} aria-haspopup="dialog" onClick={(e) => void chooseMedia(e.currentTarget)}>
     {audioMode ? <BrandGlyph name="sound" size={21} /> : <BrandGlyph name="film" size={21} />}<span>{audioMode ? t("音频") : t("视频")}</span><ChevronDown size={12} />
   </button>;
+  const queueControl = (
+    <button
+      type="button"
+      className={`ctrl-queue-btn ${queueCount > 0 ? "has-items" : ""}`}
+      aria-label={t("播放列表")}
+      onClick={() => { selectionFeedback(); useLibrary.getState().setQueueOpen(true); }}
+    >
+      <ListMusic size={21} />
+      {queueCount > 0 && <span className="ctrl-badge">{queueCount > 99 ? "99+" : queueCount}</span>}
+    </button>
+  );
   // Keep visited tabs mounted so switching between 字幕 / 精读 / 导读 / 问答 never loses scroll position.
   const [visited, setVisited] = useState<Tab[]>([tab]);
   useEffect(() => { setVisited([tab]); }, [ep.id]);
@@ -498,11 +718,92 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
     <div className="episode m-episode">
       <header className="m-episode-nav">
         <button className="m-back" onClick={() => useStore.getState().back()} aria-label={t("返回")}><ChevronLeft size={24} /></button>
-        <span className="clamp1">{compact && ep.showTitle && ep.showId !== "single" ? showName(ep.showTitle) : ""}</span>
-        <button className="m-back" aria-label={t("本集操作")} aria-haspopup="dialog" onClick={() => setSheet("actions")}><BrandGlyph name="more" /></button>
+        <span className="m-ep-nav-title clamp1">{compact && ep.showTitle && ep.showId !== "single" ? showName(ep.showTitle) : ""}</span>
+        <div className="m-ep-nav-trail">
+          {modeButton}
+          <button
+            type="button"
+            className={`nav-fav-btn ${fav ? "on" : ""}`}
+            aria-label={fav ? t("取消收藏") : t("收藏这一集")}
+            aria-pressed={fav}
+            onClick={() => {
+              toggleFavorite(ep, true);
+              setFavMotion((n) => n + 1);
+              selectionFeedback();
+            }}
+          >
+            <span key={favMotion} className={`nav-icon-slot ${favMotion && fav ? "bookmark-placed" : ""}`}>
+              <Bookmark size={20} strokeWidth={1.85} fill={fav ? "currentColor" : "none"} />
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`nav-sleep-btn ${sleepMode !== "off" ? "on" : ""}`}
+            aria-label={t("睡眠定时")}
+            onClick={() => { selectionFeedback(); useSleepTimer.getState().setSheetOpen(true); }}
+          >
+            <MoonStar size={sleepMode !== "off" ? 14 : 20} strokeWidth={sleepMode !== "off" ? 2 : 1.85} />
+            {sleepMode === "duration" && <span>{formatSleepCountdown(sleepRemaining)}</span>}
+            {sleepMode === "end-of-episode" && <span>{t("本集")}</span>}
+          </button>
+          <button className="m-back" aria-label={t("本集操作")} aria-haspopup="dialog" onClick={() => setSheet("actions")}><BrandGlyph name="more" /></button>
+        </div>
       </header>
-      {sheet === "actions" && <EpisodeActions ep={ep} chapterCount={chapters.length} onChapters={() => setSheet("chapters")} close={() => setSheet(null)} />}
-      {sheet === "chapters" && <ChapterSheet ep={ep} chapters={chapters} onClose={() => setSheet(null)} />}
+      {sheet === "actions" && <EpisodeActions ep={ep} chapterCount={chapters.length} hasOfficialChapters={officialChapters.length > 0} onChapters={() => setSheet("chapters")} onExport={() => setSheet("export")} onPkm={() => setSheet("pkm")} close={() => setSheet(null)} />}
+      {sheet === "chapters" && (
+        <ChapterSheet
+          ep={ep}
+          chapters={chapters}
+          canRegenerate={!officialChapters.length && !!transcript}
+          onRegenerate={() => void generateChaptersForEpisode(ep)}
+          onClose={() => setSheet(null)}
+        />
+      )}
+      {sheet === "pkm" && <MobileSheet title={t("导出知识笔记")} onClose={() => setSheet(null)}>
+        <button onClick={async () => {
+          setSheet(null);
+          try {
+            const md = await buildEpisodeMarkdown(ep);
+            const name = `${ep.title.replace(/[/\\:*?"<>|]/g, "_").trim().slice(0, 48) || "episode"}.md`;
+            await shareText(md, name);
+          } catch { useStore.getState().notify(t("导出失败")); }
+        }}>
+          <Share size={18} />
+          <span>{t("导出完整 Markdown")}</span>
+          <small>{t("包含导读、精读、金句与章节，适配 Obsidian / Notion / 飞书")}</small>
+        </button>
+        <button onClick={async () => {
+          setSheet(null);
+          try {
+            const md = await buildEpisodeMarkdown(ep);
+            await navigator.clipboard.writeText(md);
+            useStore.getState().notify(t("已复制完整笔记，可粘贴到笔记软件"));
+          } catch { useStore.getState().notify(t("复制失败")); }
+        }}>
+          <Copy size={18} />
+          <span>{t("复制全文 Markdown")}</span>
+          <small>{t("一键复制到剪贴板")}</small>
+        </button>
+      </MobileSheet>}
+      {sheet === "export" && <MobileSheet title={t("导出字幕")} onClose={() => setSheet(null)}>
+        {([
+          ["srt", "SRT", t("带时间轴，适合视频剪辑与播放器")],
+          ["txt", "TXT", t("纯文本带时间戳，适合阅读与整理")],
+          ["md", "Markdown", t("标题与分段，适合导入笔记工具")],
+        ] as const).map(([fmt, label, desc]) => (
+          <button key={fmt} onClick={async () => {
+            setSheet(null);
+            const res = exportSubtitleContent(ep, fmt);
+            if (!res) return;
+            try { await shareText(res.text, res.name); }
+            catch { useStore.getState().notify(t("导出失败")); }
+          }}>
+            <Share size={18} />
+            <span>{label}</span>
+            <small>{desc}</small>
+          </button>
+        ))}
+      </MobileSheet>}
       {sheet === "media" && <MobileSheet title={t("播放方式")} onClose={() => setSheet(null)}>
         {mediaOptions.map(({ id, title, glyph, selected }) => <button key={id} aria-pressed={selected} onClick={() => {
           setSheet(null); if (!selected) { selectionFeedback(); switchTo(id === "audio"); }
@@ -518,6 +819,21 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
               {followed && ep.showTitle ? <button className="ep-show-link" onClick={() => useStore.getState().go({ kind: "show", id: ep.showId })}>{showName(ep.showTitle)}<ChevronRight size={13} aria-hidden /></button>
                 : ep.showTitle && ep.showId !== "single" ? <span className="ep-show-name">{showName(ep.showTitle)}</span> : null}
               <span>{[duration(ep.duration), date(ep.published)].filter(Boolean).join(" · ")}</span>
+              {aiChapProgress ? (
+                <button type="button" className="ep-chapter-link is-busy" onClick={() => { selectionFeedback(); stopAiChapters(ep.id); }}>
+                  <Loader2 size={12} className="spin" aria-hidden />
+                  <span>{aiChapProgress.found > 0 ? t("AI 分章中 · 已识别 {n} 章", { n: aiChapProgress.found }) : t("正在生成 AI 章节…")}</span>
+                  <X size={11} aria-hidden />
+                </button>
+              ) : chapters.length > 0 ? (
+                <button type="button" className="ep-chapter-link" onClick={() => { selectionFeedback(); setSheet("chapters"); }}>
+                  <ListOrdered size={12} aria-hidden /><span>{t("{n} 个章节", { n: chapters.length })}</span><ChevronRight size={12} aria-hidden />
+                </button>
+              ) : (!officialChapters.length && !!transcript) && (
+                <button type="button" className="ep-chapter-link is-trigger" onClick={() => void generateChaptersForEpisode(ep)}>
+                  <ListOrdered size={12} aria-hidden /><span>{aiChapErr ? t("重试 AI 分章") : t("AI 生成章节")}</span>
+                </button>
+              )}
               {epShow?.kind === "qiaomu" && !hasDeep && (
                 <span className="ep-deep-pending" title={t("已同步官方最新音频，乔木精读上线后会自动补齐")}>
                   <BookOpen size={11} /> {t("精读生成中")}
@@ -527,17 +843,18 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
           </div>
         </div>
         {showVideo ? (
-          isCurrent ? <VideoSlot ep={ep} overlay={videoOverlay} onUnplayable={both ? onUnplayable : undefined} onRecoveryChange={setVideoRecovery} /> :
+          isCurrent ? <VideoSlot ep={ep} overlay={videoOverlay} onUnplayable={both ? onUnplayable : undefined} onRecoveryChange={setVideoRecovery} onClick={compact ? () => setExpanded(true) : undefined} /> :
           <button className="video-slot video-preview" onClick={startPlayback} aria-label={t("播放这一集")}>
             <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" /><BrandGlyph name="play" size={28} />
           </button>
-        ) : tab !== "transcript" && (
+        ) : audioCaptions && !!transcript && (
           <div className="audio-sub mobile-caption" ref={caption}><AudioSubtitles ep={ep} /></div>
         )}
-        {!ep.audioUrl && !ep.videoId && !saved ? <p className="muted small">{t("这集没有音频地址")}</p> : isCurrent ? <div className="controls-slot"><Controls leading={modeButton || undefined} chapters={chapters} /></div> : (
-          <div className="m-start-row">{modeButton}<button className="btn primary m-play" onClick={startPlayback}><BrandGlyph name="play" size={22} /> {t("播放这一集")}</button></div>
+        {!ep.audioUrl && !ep.videoId && !saved ? <p className="muted small">{t("这集没有音频地址")}</p> : isCurrent ? <div className="controls-slot"><Controls trailing={queueControl} chapters={chapters} /></div> : (
+          <div className="m-start-row"><button className="btn primary m-play" onClick={startPlayback}><BrandGlyph name="play" size={22} /> {t("播放这一集")}</button>{queueControl}</div>
         )}
         <LineActions />
+        <SubtitleTuneHost />
         {collapsible && isCurrent && !showingRecovery && <button className="reader-toggle" aria-label={compact ? t("展开播放器") : t("收起播放器")} aria-expanded={!compact} onClick={() => setExpanded(!expanded)}><ChevronDown size={20} className={compact ? "" : "flip"} /></button>}
         {compact && isCurrent && <ReaderProgress />}
       </section>
@@ -567,6 +884,11 @@ function EpisodeBody({ ep, tab, setTab, startAudio }: { ep: Episode; tab: Tab; s
                 <SummaryPanel ep={ep} onSubtitles={() => setTab("transcript")} />
                 {notes && <div className="guide-notes"><Notes ep={ep} text={notes} /></div>}
               </div></PanelBoundary>
+            </div>
+          )}
+          {visited.includes("quotes") && (
+            <div className={`tab-pane ${tab === "quotes" ? "" : "off"}`} hidden={tab !== "quotes"}>
+              <PanelBoundary><QuotesPanel ep={ep} onSubtitles={() => setTab("transcript")} /></PanelBoundary>
             </div>
           )}
           {visited.includes("chat") && (

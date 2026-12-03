@@ -20,6 +20,7 @@ pub struct ShareArgs { text: Option<String>, path: Option<String>, mime: Option<
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NowPlaying {
+    episode_id: Option<String>,
     title: String,
     artist: Option<String>,
     artwork: Option<String>,
@@ -27,6 +28,8 @@ pub struct NowPlaying {
     position: Option<f64>,
     rate: Option<f64>,
     playing: bool,
+    skip_forward: Option<f64>,
+    skip_backward: Option<f64>,
 }
 
 fn run<R: Runtime>(app: &tauri::AppHandle<R>, method: &str, args: impl Serialize) -> Result<(), String> {
@@ -266,9 +269,179 @@ async fn save_photo<R: Runtime>(app: tauri::AppHandle<R>, path: String, title: O
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceArgs {
+    mode: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadTextFileArgs {
+    url: String,
+}
+
+#[tauri::command]
+async fn read_text_file<R: Runtime>(app: tauri::AppHandle<R>, url: String) -> Result<Option<PickedTextFile>, String> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Err("no native plugin".into());
+        };
+        handle
+            .run_mobile_plugin_async::<Option<PickedTextFile>>("readTextFile", ReadTextFileArgs { url })
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = (app, url);
+        Err("only on phones".into())
+    }
+}
+
+#[cfg(target_os = "android")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectClipboardPayload {
+    has_url: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Deserialize)]
+struct ClipboardTextPayload {
+    text: Option<String>,
+}
+
+#[tauri::command]
+async fn detect_clipboard_url<R: Runtime>(app: tauri::AppHandle<R>) -> Result<bool, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Ok(false);
+        };
+        handle
+            .run_mobile_plugin_async::<bool>("detectClipboardUrl", Value::Null)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Ok(false);
+        };
+        let res = handle
+            .run_mobile_plugin_async::<DetectClipboardPayload>("detectClipboardUrl", Value::Null)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res.has_url)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn read_clipboard_text<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Ok(None);
+        };
+        handle
+            .run_mobile_plugin_async::<Option<String>>("readClipboardText", Value::Null)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Ok(None);
+        };
+        let res = handle
+            .run_mobile_plugin_async::<ClipboardTextPayload>("readClipboardText", Value::Null)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res.text)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn set_appearance<R: Runtime>(app: tauri::AppHandle<R>, mode: String) -> Result<(), String> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        run(&app, "setAppearance", AppearanceArgs { mode })
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = (app, mode);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+#[derive(Deserialize)]
+struct PendingUrlsPayload {
+    urls: Vec<String>,
+}
+
+#[tauri::command]
+async fn take_pending_urls<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Vec<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else {
+            return Ok(vec![]);
+        };
+        let res = handle
+            .run_mobile_plugin_async::<PendingUrlsPayload>("takePendingUrls", Value::Null)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res.urls)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(vec![])
+    }
+}
+
+/// Android sideload updates. Both commands read the fixed manifest `subcast.qiaomu.ai/download/mobile.json`
+/// natively (it sends no CORS headers), so the page can never point the installer at another APK.
+/// `check_update` returns {version, notes, size}; `install_update` downloads the APK, checks its sha256 and opens the
+/// system installer, sending `update-progress` {received, total} while it downloads.
+async fn android_only<R: Runtime>(app: tauri::AppHandle<R>, method: &str) -> Result<Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let Some(handle) = app.state::<Mobile<R>>().0.clone() else { return Err("no native plugin".into()) };
+        handle.run_mobile_plugin_async::<Value>(method, Value::Null).await.map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, method);
+        Err("only on Android".into())
+    }
+}
+
+#[tauri::command]
+async fn check_update<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Value, String> {
+    android_only(app, "checkUpdate").await
+}
+
+#[tauri::command]
+async fn install_update<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Value, String> {
+    android_only(app, "installUpdate").await
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("mobile")
-        .invoke_handler(tauri::generate_handler![share, export_pdf, render_speech, now_playing, clear_now_playing, insets, selection_feedback, podcast_audio, update_glass_dock, present_settings_index, pick_text_file, save_photo])
+        .invoke_handler(tauri::generate_handler![share, export_pdf, render_speech, now_playing, clear_now_playing, insets, selection_feedback, podcast_audio, update_glass_dock, present_settings_index, pick_text_file, save_photo, set_appearance, read_text_file, detect_clipboard_url, read_clipboard_text, take_pending_urls, check_update, install_update])
         .setup(|app, api| {
             #[cfg(target_os = "android")]
             let handle = Some(api.register_android_plugin("ai.qiaomu.subcast.mobileplugin", "MobilePlugin")?);

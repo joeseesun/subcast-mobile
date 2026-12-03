@@ -2,7 +2,9 @@ import { useShallow } from "zustand/react/shallow";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Check, Loader2, Maximize2, Minimize2, Play } from "lucide-react";
+import { ALargeSmall, Check, Loader2, Maximize2, Minimize2, Play } from "lucide-react";
+import { openSubtitleTune } from "./SubtitleTuneSheet";
+import { setSubLift } from "../lib/reading";
 import { BrandGlyph } from "./BrandGlyph";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -10,17 +12,21 @@ import { api, type Episode } from "../lib/api";
 import { selectionFeedback } from "../lib/feedback";
 import { clock } from "../lib/format";
 import { loadYouTube } from "../lib/youtube";
-import { useStore, type PlayerHandle } from "../store";
-import { IS_MAC, t, tr } from "../lib/i18n";
+import { saveLocalCheckpoint, useStore, type PlayerHandle } from "../store";
+import { IS_ANDROID, IS_MAC, t, tr } from "../lib/i18n";
 import { audioSrc, useOffline } from "../lib/offline";
 import { playNext } from "../lib/library";
-import { useNativeVideoLayout } from "../lib/nativeVideoLayout";
+import { markEnded, notePlaybackProgress } from "../lib/watched";
+import { consumeEndOfEpisodeSleepTimer } from "../lib/sleepTimer";
+import { scheduleAutoSync } from "../lib/sync";
+import { readNativeVideoLayout, useNativeVideoLayout } from "../lib/nativeVideoLayout";
 import { useJobs } from "../lib/jobs";
 import { buildCues, type Cue } from "./EpisodeView";
 import { chapterAt, type Chapter } from "../lib/chapters";
 import { STORE } from "../lib/edition";
+import { type PlaybackEpisode } from "../lib/playbackMode";
 
-const SAVE_EVERY = 10;
+const SAVE_EVERY = 5;
 /** Starts an episode as soon as its player exists: right away when it does, or when it appears (a YouTube
  *  player takes a moment to load). Replaces "wait 400 ms and hope". */
 export function playSoon(id: string) {
@@ -46,17 +52,38 @@ export function seekEpisode(ep: Episode, time: number) {
   playSoon(ep.id);
 }
 
-useStore.subscribe((s, prev) => {
-  if (s.player && s.player !== prev.player && s.playWhenReady === s.player.episodeId && s.current?.id === s.playWhenReady) {
-    const p = s.player;
-    useStore.setState({ playWhenReady: null });
-    if (useStore.getState().player === p) p.play();
-  }
-});
+export function startPlayWhenReady() {
+  return useStore.subscribe((s, prev) => {
+    if (s.player && s.player !== prev.player && s.playWhenReady === s.player.episodeId && s.current?.id === s.playWhenReady) {
+      const p = s.player;
+      useStore.setState({ playWhenReady: null });
+      if (useStore.getState().player === p) p.play();
+    }
+  });
+}
 
 /** Playback asked for, sound not there yet: the controls show it, and say more if it takes long. */
 export const waiting = (on: boolean) => { const s = useStore.getState(); if (on ? !s.loadingSince : s.loadingSince) s.set({ loadingSince: on ? Date.now() : null }); };
-let lastSaved = 0;
+let lastSaved = { id: "", time: 0 };
+function flushProgress(ep: Episode, time: number, force = false, flushBlob = false) {
+  if (!Number.isFinite(time) || time < 0) return;
+  notePlaybackProgress(ep, time);
+  if (force || lastSaved.id !== ep.id || Math.abs(time - lastSaved.time) >= SAVE_EVERY) {
+    lastSaved = { id: ep.id, time };
+    saveLocalCheckpoint(ep.id, time, flushBlob);
+    if (time > 0.2 || force) void api.setProgress(ep.id, time).catch(() => {});
+  }
+}
+if (typeof document !== "undefined") {
+  const flushOnHide = () => {
+    const s = useStore.getState();
+    if (!s.current) return;
+    noteListening(s.current, false);
+    if (s.time > 0) flushProgress(s.current, s.time, true, true);
+  };
+  document.addEventListener("visibilitychange", () => { if (document.hidden) flushOnHide(); });
+  window.addEventListener("pagehide", flushOnHide);
+}
 // Listening time: wall-clock time while playing, at most 2 s per tick (a seek or a sleeping laptop adds
 // nothing), flushed every 20 s and on pause.
 let heard = { id: "", show: "", secs: 0, at: 0, translated: false };
@@ -73,12 +100,36 @@ export function noteListening(ep: Episode, playing: boolean) {
   if (heard.secs >= 20 || (!playing && heard.secs > 0)) flushHeard();
 }
 
+const introSkipped = new Set<string>();
+const outroTriggered = new Set<string>();
+
 function track(ep: Episode, time: number, length?: number) {
   const s = useStore.getState();
   if (s.current?.id !== ep.id) return;
   noteListening(ep, s.playing);
   s.set({ time, ...(length ? { length } : {}) });
-  if (Math.abs(time - lastSaved) > SAVE_EVERY) { lastSaved = time; void api.setProgress(ep.id, time); }
+  notePlaybackProgress(ep, time, length);
+  flushProgress(ep, time, false, false);
+
+  if (!s.playing || !s.player || s.player.episodeId !== ep.id) return;
+  const skip = ep.showId !== "single" ? s.settings.showSkips?.[ep.showId] : undefined;
+  const totalLen = length ?? s.length;
+  if (skip?.intro && skip.intro > 0 && time < 2.5 && (!totalLen || totalLen > skip.intro + 15) && !introSkipped.has(ep.id)) {
+    introSkipped.add(ep.id);
+    s.player.seek(skip.intro);
+    s.notify(t("已跳过片头 {s} 秒", { s: skip.intro }));
+    return;
+  }
+  if (skip?.outro && skip.outro > 0 && totalLen > skip.outro + 30 && time >= totalLen - skip.outro && !outroTriggered.has(ep.id)) {
+    outroTriggered.add(ep.id);
+    flushProgress(ep, totalLen, true, true);
+    markEnded(ep, totalLen);
+    scheduleAutoSync();
+    s.notify(t("已跳过片尾 {s} 秒", { s: skip.outro }));
+    if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+    else s.player.pause?.();
+    return;
+  }
 }
 
 function syncBuffer(el: HTMLMediaElement, id: string) {
@@ -122,12 +173,66 @@ function mediaHandle(el: HTMLMediaElement, episodeId: string) {
 /** The audio element lives at the app root so playback continues while browsing. */
 export function AudioEngine() {
   const current = useStore((s) => s.current);
-  return current && !current.videoId ? <EpisodeAudio key={current.id} audio={current} /> : null;
+  return current && !current.videoId ? <SelectedAudio key={current.id} audio={current} /> : null;
 }
 
-type AudioRoute = "system" | "system-relay" | "web" | "web-original" | "web-relay";
+function SelectedAudio({ audio }: { audio: PlaybackEpisode }) {
+  const saved = useOffline((s) => !!s.saved[audio.id]);
+  const pending = useStore((s) => s.playWhenReady === audio.id);
+  const videoId = audio.audioOnlyVideoId;
+  const needsYouTube = !!videoId && !saved && !audio.audioUrl;
+  // Once resolution starts, an arriving download or publisher URL must not unmount
+  // the player and lose the current play request. Reconsider sources on explicit retry.
+  const [pinned, setPinned] = useState(false);
+  useEffect(() => { if (pending && needsYouTube) setPinned(true); }, [pending, needsYouTube]);
+  if (videoId && (pinned || needsYouTube)) {
+    return <YouTubeAudio key={videoId} audio={audio} videoId={videoId} onRetrySource={() => {
+      if (needsYouTube) return false;
+      setPinned(false);
+      return true;
+    }} />;
+  }
+  return <EpisodeAudio audio={audio} />;
+}
+
+function YouTubeAudio({ audio, videoId, onRetrySource }: { audio: Episode; videoId: string; onRetrySource: () => boolean }) {
+  const [attempt, setAttempt] = useState(0);
+  const [url, setUrl] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const pending = useStore((s) => s.playWhenReady === audio.id);
+  const [started, setStarted] = useState(false);
+  const loadingSince = useStore((s) => s.current?.id === audio.id ? s.loadingSince : null);
+  useEffect(() => { if (pending) setStarted(true); }, [pending]);
+  useEffect(() => {
+    if (!started || !loadingSince || failed) return;
+    // Include relay and decoder startup, not only the resolver request.
+    const timer = window.setTimeout(() => {
+      if (useStore.getState().loadingSince === loadingSince) setFailed(true);
+    }, Math.max(0, 30_000 - (Date.now() - loadingSince)));
+    return () => window.clearTimeout(timer);
+  }, [started, loadingSince, failed]);
+  useEffect(() => {
+    if (!started) return;
+    let active = true;
+    void api.youtubeAudio(videoId).then(({ url }) => {
+      if (active) setUrl(url);
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [videoId, attempt, started]);
+  if (failed) return <AudioFailed ep={audio} asked={!!loadingSince} reason={t("这集暂时取不到音轨，可以切回视频")} onRetry={() => {
+    if (onRetrySource()) return;
+    setUrl(undefined);
+    setFailed(false);
+    setAttempt((n) => n + 1);
+  }} />;
+  return url ? <WebAudio audio={audio} override={url} onFail={() => setFailed(true)} /> : null;
+}
+
+type AudioRoute = "system-local" | "system" | "system-relay" | "web" | "web-original" | "web-relay";
 const mediaError = (code: number) =>
   code === 2 ? t("网络中断，音频没能下载下来") : code === 3 ? t("音频文件解码失败") : code === 4 ? t("这个音频地址或格式播放不了") : "";
+
+const HAS_SYSTEM_AUDIO = IS_MAC || IS_ANDROID;
 
 /** Audio never gives up on the first error (after the desktop app): a local copy that won't open falls back to the
  *  original address, the system player gets a second try through SubCast's loopback route (proxy, then direct;
@@ -140,8 +245,10 @@ function EpisodeAudio({ audio }: { audio: Episode }) {
   useEffect(() => { if (!playing || !saved) setLocal(!!saved); }, [saved, playing]);
   const remote = /^https?:\/\//i.test(audio.audioUrl ?? "");
   const routes: AudioRoute[] = local
-    ? (remote ? ["web", "web-original", "web-relay"] : ["web"])
-    : IS_MAC && remote ? ["system", "system-relay", "web-original", "web-relay"] : ["web", "web-original", "web-relay"];
+    ? (HAS_SYSTEM_AUDIO
+        ? (remote ? ["system-local", "web", "web-original", "web-relay"] : ["system-local", "web"])
+        : (remote ? ["web", "web-original", "web-relay"] : ["web"]))
+    : HAS_SYSTEM_AUDIO && remote ? ["system", "system-relay", "web-original", "web-relay"] : ["web", "web-original", "web-relay"];
   const key = routes.join();
   const [stage, setStage] = useState(0);
   const [relay, setRelay] = useState<string | null>(null);
@@ -176,8 +283,9 @@ function EpisodeAudio({ audio }: { audio: Episode }) {
   }, [relayed, audio.audioUrl]);
 
   if (!route) return <AudioFailed ep={audio} asked={asked.current} reason={why.current} onRetry={() => { why.current = ""; asked.current = true; setRelay(null); setStage(0); }} />;
-  if (route === "system" || route === "system-relay") {
-    const src = route === "system" ? audio.audioUrl! : relay;
+  if (route === "system-local" || route === "system" || route === "system-relay") {
+    const localUrl = saved ? (saved.startsWith("file://") ? saved : encodeURI(`file://${saved}`)) : null;
+    const src = route === "system-local" ? localUrl : route === "system" ? audio.audioUrl! : relay;
     if (!src) return null;
     return <SystemAudio key={route} ep={audio} src={src} onFallback={(failure) => {
       // The bridge itself failing means the native player is out: go straight to the web player.
@@ -213,7 +321,7 @@ function AudioFailed({ ep, asked, reason, onRetry }: { ep: Episode; asked: boole
 
 type MediaStatus = {
   session: string; event: string; playing: boolean; waiting: boolean; revision: number;
-  time: number; duration: number; buffer: number;
+  time: number; duration: number; buffer: number; lift?: number;
 };
 type SystemFailure = "bridge" | "source";
 type NativeCommand = (action: string, values?: object) => Promise<void>;
@@ -244,11 +352,12 @@ const vttText = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").re
 /** A WebVTT file of the timeline: iOS shows it in its own full-screen video player, where page overlays can't go. */
 function useCueTrack(ep: Episode): string | null {
   const cues = useCueTimeline(ep);
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const url = useMemo(() => {
     if (!cues?.length) return null;
-    const body = cues.map((c, i) => `${i + 1}\n${vttTime(c.s)} --> ${vttTime(c.e)}\n${[c.zh, c.o].filter(Boolean).map((x) => vttText(x!)).join("\n")}`).join("\n\n");
+    const body = cues.map((c, i) => `${i + 1}\n${vttTime(c.s)} --> ${vttTime(c.e)}\n${(origFirst ? [c.o, c.zh] : [c.zh, c.o]).filter(Boolean).map((x) => vttText(x!)).join("\n")}`).join("\n\n");
     return URL.createObjectURL(new Blob([`WEBVTT\n\n${body}\n`], { type: "text/vtt" }));
-  }, [cues]);
+  }, [cues, origFirst]);
   useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
   return url;
 }
@@ -289,7 +398,7 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
       episodeId: ep.id, systemVideo: video,
       play, pause,
       toggle: () => requested ? pause() : play(),
-      seek: (value) => { useStore.setState({ time: value }); setIntent("seek", value); },
+      seek: (value) => { useStore.setState({ time: value }); flushProgress(ep, value, true, true); setIntent("seek", value); },
       setRate: (value) => transport("rate", { value }),
       toggleMute: () => { muted = !muted; transport("mute", { value: muted ? 1 : 0 }); return muted; },
     };
@@ -297,20 +406,28 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
       const s = useStore.getState();
       if (!active || failed || status.session !== session || s.current?.id !== ep.id || !!s.current.videoId !== video) return;
       if (status.event === "failed") { fallback("source"); return; }
-      if (status.revision < revision) return;
-      if (s.playing && !status.playing) void api.setProgress(ep.id, status.time);
+      if (!["interrupted", "resumed", "ended", "remote"].includes(status.event) && status.revision < revision) return;
+      if (status.event === "interrupted" || (s.playing && !status.playing)) flushProgress(ep, status.time, true, true);
       lastPosition = status.time;
       played ||= status.playing;
       s.set({ playing: status.playing, bufferedUntil: status.buffer });
       requested = status.playing || status.waiting;
       waiting(status.waiting);
       track(ep, status.time, status.duration);
-      if (status.event === "ended") { void api.setProgress(ep.id, status.duration || status.time); void playNext(); }
+      if (status.event === "ended") {
+        const finalSec = status.duration || status.time;
+        flushProgress(ep, finalSec, true, true);
+        markEnded(ep, finalSec);
+        scheduleAutoSync();
+        if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+      }
     });
+    const onVisible = () => { if (!document.hidden && active) void send("status").catch(() => {}); };
+    document.addEventListener("visibilitychange", onVisible);
     void listener.then(async () => {
       if (!active) return;
       const s = useStore.getState();
-      await send("prepare", { url: src, value: s.time, rate: s.settings.playbackRate, video });
+      await send("prepare", { episodeId: ep.id, url: src, value: s.time, rate: s.settings.playbackRate, video });
       if (active && !failed) {
         useStore.setState({ player: handle });
         setCommand(() => send);
@@ -318,8 +435,9 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
     }).catch(() => fallback("bridge"));
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", onVisible);
       if (useStore.getState().player === handle) useStore.setState({ player: null, bufferedUntil: 0, playing: false });
-      if (played && lastPosition > 0) void api.setProgress(ep.id, lastPosition);
+      if (played && lastPosition > 0) flushProgress(ep, lastPosition, true, true);
       void send("dispose").catch(() => {});
       void listener.then((l) => l.unregister()).catch(() => {});
     };
@@ -356,8 +474,45 @@ function SystemVideo({ ep, src, onFallback }: { ep: Episode; src: string; onFall
   </div>;
 }
 
+type VoiceBoostChain = { ctx: AudioContext; boost: BiquadFilterNode; hp: BiquadFilterNode };
+const voiceChains = new WeakMap<HTMLAudioElement, VoiceBoostChain>();
+
+function applyVoiceBoost(el: HTMLAudioElement, enabled: boolean) {
+  let chain = voiceChains.get(el);
+  if (!chain && enabled) {
+    try {
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const src = ctx.createMediaElementSource(el);
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.value = 95;
+      const boost = ctx.createBiquadFilter();
+      boost.type = "peaking";
+      boost.frequency.value = 2400;
+      boost.Q.value = 1.0;
+      boost.gain.value = 3.5;
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -22;
+      comp.ratio.value = 3;
+      src.connect(hp);
+      hp.connect(boost);
+      boost.connect(comp);
+      comp.connect(ctx.destination);
+      chain = { ctx, boost, hp };
+      voiceChains.set(el, chain);
+    } catch { return; }
+  }
+  if (!chain) return;
+  if (enabled && chain.ctx.state === "suspended") void chain.ctx.resume().catch(() => {});
+  chain.hp.frequency.value = enabled ? 95 : 10;
+  chain.boost.gain.value = enabled ? 3.5 : 0;
+}
+
 function WebAudio({ audio, override, onFail }: { audio: Episode; override?: string; onFail: (code: number) => void }) {
   const rate = useStore((s) => s.settings.playbackRate);
+  const voiceBoost = useStore((s) => !!s.settings.voiceBoost);
   const ref = useRef<HTMLAudioElement>(null);
   const saved = useOffline((s) => s.saved[audio.id]?.path);
   // A completed download takes over at the next pause. Also notice audio URLs hydrated after a queue starts.
@@ -378,6 +533,11 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
   }, [audio.id, !!src]);
 
   useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate, src]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (voiceBoost || voiceChains.has(el)) applyVoiceBoost(el, voiceBoost);
+  }, [voiceBoost, src]);
 
   if (!src) return null;
   return (
@@ -402,10 +562,16 @@ function WebAudio({ audio, override, onFail }: { audio: Episode; override?: stri
       onPause={(e) => {
         waiting(false);
         useStore.getState().set({ playing: false });
-        void api.setProgress(audio.id, e.currentTarget.currentTime);
+        flushProgress(audio, e.currentTarget.currentTime, true, true);
         setSrc(pick());
       }}
-      onEnded={(e) => { void api.setProgress(audio.id, e.currentTarget.duration || e.currentTarget.currentTime); playNext(); }}
+      onEnded={(e) => {
+        const finalSec = e.currentTarget.duration || e.currentTarget.currentTime;
+        flushProgress(audio, finalSec, true, true);
+        markEnded(audio, finalSec);
+        scheduleAutoSync();
+        if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+      }}
       onError={(e) => {
         const el = e.currentTarget, code = el.error?.code ?? 0;
         if (code === 1) return; // aborted: a new source is on its way
@@ -431,28 +597,160 @@ function hideYouTubeCaptions(player: any) {
 
 export const RATES = [0.8, 1, 1.15, 1.25, 1.5, 1.75, 2];
 
+/** Store edition on iOS: YouTube's official IFrame player embedded inline over the video slot with bilingual captions. */
+function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: string) => void }) {
+  const stage = useRef<HTMLDivElement>(null);
+  const failedRef = useRef(onFailed);
+  failedRef.current = onFailed;
+  const sessionRef = useRef<string | null>(null);
+  const [preparedSession, setPreparedSession] = useState<string | null>(null);
+  const cues = useCueTimeline(ep);
+  useEffect(() => {
+    if (!preparedSession || !cues) return;
+    void invoke("plugin:mobile|podcast_audio", { command: { session: preparedSession, action: "embed-cues", cues } }).catch(() => {});
+  }, [preparedSession, cues]);
+  const layout = useMemo(() => preparedSession
+    ? (value: object) => invoke("plugin:mobile|podcast_audio", { command: { session: preparedSession, action: "embed-layout", layout: value } })
+    : null, [preparedSession]);
+  useNativeVideoLayout(stage, layout);
+
+  useEffect(() => {
+    const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    sessionRef.current = session;
+    let active = true, failed = false, muted = false, requested = false, waitingSince = 0, played = false;
+    let lastPosition = useStore.getState().current?.id === ep.id ? useStore.getState().time : ep.progress;
+    let revision = 0;
+    let pending = Promise.resolve<unknown>(undefined);
+    const fail = (reason: string) => {
+      if (!active || failed) return;
+      failed = true;
+      waiting(false);
+      useStore.setState({ playing: false, playWhenReady: null });
+      failedRef.current(reason);
+    };
+    const send: NativeCommand = (action, values = {}) => {
+      const run = pending.catch(() => {}).then(async () => {
+        if (active || action === "embed-dispose") await invoke("plugin:mobile|podcast_audio", { command: { session, action, ...values } });
+      });
+      pending = run.catch(() => {});
+      return run;
+    };
+    const setIntent = (action: "embed-play" | "embed-pause" | "embed-seek", value?: number) => {
+      requested = action !== "embed-pause";
+      waitingSince = requested ? Date.now() : 0;
+      waiting(requested);
+      void send(action, { value, revision: ++revision }).catch(() => fail(t("暂时无法播放视频")));
+    };
+    const play = () => setIntent("embed-play");
+    const pause = () => setIntent("embed-pause");
+    const handle: PlayerHandle = {
+      episodeId: ep.id,
+      systemVideo: true,
+      play,
+      pause,
+      toggle: () => {
+        const isPlaying = useStore.getState().playing;
+        if (isPlaying) pause();
+        else if (requested && waitingSince && Date.now() - waitingSince < 3000) pause();
+        else play();
+      },
+      seek: (value) => { useStore.setState({ time: value }); flushProgress(ep, value, true, true); setIntent("embed-seek", value); },
+      setRate: (rate) => { void send("embed-rate", { rate }).catch(() => {}); },
+      toggleMute: () => { muted = !muted; void send("embed-mute", { value: muted ? 1 : 0 }).catch(() => {}); return muted; },
+    };
+    const listener = addPluginListener<MediaStatus>("mobile", "podcast", (status) => {
+      const s = useStore.getState();
+      if (!active || failed || status.session !== session || s.current?.id !== ep.id || !s.current.videoId) return;
+      if (status.event === "failed") { fail(t("暂时无法播放视频")); return; }
+      if (status.event === "fullscreen-exit") {
+        if (s.theater) toggleTheater(false);
+        return;
+      }
+      if (status.event === "subtitle-lift" && typeof status.lift === "number") {
+        setSubLift(status.lift);
+        return;
+      }
+      if (!["ready", "ended", "fullscreen-exit", "subtitle-lift"].includes(status.event) && status.revision < revision) return;
+      if (s.playing && !status.playing) flushProgress(ep, status.time, true, true);
+      lastPosition = status.time;
+      played ||= status.playing;
+      s.set({ playing: status.playing });
+      requested = status.playing;
+      waitingSince = status.waiting ? (waitingSince || Date.now()) : 0;
+      waiting(status.waiting);
+      track(ep, status.time, status.duration || undefined);
+      if (status.event === "ended") {
+        const finalSec = status.duration || status.time;
+        flushProgress(ep, finalSec, true, true);
+        markEnded(ep, finalSec);
+        scheduleAutoSync();
+        if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+      }
+    });
+    void listener.then(async () => {
+      if (!active) return;
+      const s = useStore.getState();
+      const startTime = s.current?.id === ep.id ? s.time : ep.progress;
+      const autoplay = s.playWhenReady === ep.id;
+      if (autoplay) {
+        requested = true;
+        waitingSince = Date.now();
+        useStore.setState({ playWhenReady: null });
+      }
+      const initialLayout = readNativeVideoLayout(stage.current);
+      await send("embed-prepare", {
+        episodeId: ep.id,
+        youtubeID: ep.videoId,
+        value: startTime,
+        rate: s.settings.playbackRate,
+        autoplay,
+        layout: initialLayout ?? undefined,
+        cues: cues ?? [],
+      });
+      if (active && !failed) {
+        useStore.setState({ player: handle });
+        setPreparedSession(session);
+      }
+    }).catch(() => fail(t("暂时无法播放视频")));
+    return () => {
+      active = false;
+      sessionRef.current = null;
+      setPreparedSession(null);
+      if (useStore.getState().player === handle) useStore.setState({ player: null, playing: false });
+      if (played && lastPosition > 0) flushProgress(ep, lastPosition, true, true);
+      void send("embed-dispose").catch(() => {});
+      void listener.then((l) => l.unregister()).catch(() => {});
+    };
+  }, [ep.id]);
+
+  return <div className="system-video-frame inline-yt-frame" ref={stage} data-system-video>
+    <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" />
+  </div>;
+}
+
 /** On iOS, direct video uses AVPlayer with the system full-screen controls.
  * Android tries the embed first. Each failed source advances at most once. */
 export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
   ep: Episode; overlay?: React.ReactNode; onUnplayable?: () => void; onRecoveryChange?: (showing: boolean) => void;
 }) {
   // The store edition plays YouTube only in YouTube's own embedded player.
-  const routes = STORE ? ["embed"] as const : IS_MAC ? ["native-hls", "relay-hls", "relay-mp4", "embed"] as const : ["embed", "proxy-hls", "mp4"] as const;
+  const routes = STORE ? ["embed"] as const : IS_MAC ? ["native-hls", "relay-hls", "relay-mp4", "embed"] as const : ["embed", "relay-hls", "relay-mp4", "mp4"] as const;
   const [attempt, setAttempt] = useState(0);
   const [webAttempt, setWebAttempt] = useState(-1);
   const [media, setMedia] = useState<{ url: string; kind: "hls" | "mp4"; attempt: number } | null>(null);
   const [reason, setReason] = useState("");
   const [openingBackup, setOpeningBackup] = useState(false);
+  const [embedFailed, setEmbedFailed] = useState(false);
   const route = routes[attempt];
   const nativeBackup = IS_MAC && !STORE && route === "embed";
   // Store edition: when the inline embed fails, YouTube's player in a native sheet is the backup.
   const embedBackup = IS_MAC && (nativeBackup || (STORE && !route));
-  const showingRecovery = !route || nativeBackup;
+  // Store edition on iPhone: YouTube's own player embedded inline in a native WKWebView (with https origin so
+  // YouTube never returns error 153), and bilingual subtitles drawn inside it.
+  const sheetOnly = STORE && IS_MAC;
+  const showingRecovery = sheetOnly ? embedFailed : (!route || nativeBackup);
   const theater = useStore((s) => s.theater);
   const pending = useStore((s) => s.playWhenReady === ep.id);
-  // Store edition on iPhone: YouTube's own player in a sheet (its https origin is what the embed requires; the page's
-  // localhost origin gets error 153), with the bilingual subtitles drawn inside it.
-  const sheetOnly = STORE && IS_MAC;
   const cues = useCueTimeline(ep);
   const fail = (message: string) => {
     const s = useStore.getState();
@@ -461,10 +759,11 @@ export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
     setReason(message);
     setAttempt((n) => n === attempt ? n + 1 : n);
   };
+  useEffect(() => { setEmbedFailed(false); }, [ep.id]);
   useEffect(() => { onRecoveryChange?.(showingRecovery); }, [showingRecovery, onRecoveryChange]);
   useEffect(() => {
     useStore.setState({ bufferedUntil: 0 });
-    if (sheetOnly) { useStore.setState({ playing: false, loadingSince: null, playWhenReady: null }); return; }
+    if (sheetOnly) return;
     if (showingRecovery) {
       useStore.setState({ playing: false, loadingSince: null, playWhenReady: null });
       return;
@@ -498,45 +797,42 @@ export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
       setOpeningBackup(false);
     }
   };
-  // The player controls (and lock screen) start the sheet too.
-  const openRef = useRef(openBackup);
-  openRef.current = openBackup;
-  useEffect(() => {
-    if (!sheetOnly) return;
-    const open = () => void openRef.current();
-    const handle: PlayerHandle = {
-      episodeId: ep.id, play: open, toggle: open, pause: () => {},
-      seek: (time) => { useStore.setState({ time }); open(); },
-      setRate: () => {}, toggleMute: () => false,
-    };
-    useStore.getState().set({ player: handle });
-    return () => { if (useStore.getState().player === handle) useStore.getState().set({ player: null }); };
-  }, [ep.id, sheetOnly]);
   const openVideo = () => {
     const time = Math.floor(useStore.getState().time);
     void openUrl(`https://www.youtube.com/watch?v=${ep.videoId}&t=${time}s`);
   };
   if (sheetOnly) return (
-    <div className="video">
-      <button className="video-loading" onClick={() => { selectionFeedback(); void openBackup(); }} aria-label={t("播放视频")}>
-        <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" />
-        <span className="big-play">{openingBackup ? <Loader2 className="spin" /> : <Play fill="currentColor" />}</span>
-      </button>
-      <div className="video-sheet-actions">
-        {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
-        <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>
-      </div>
+    <div className={`video ${theater ? "theater" : ""}`}>
+      {embedFailed ? (
+        <div className="video-error" role="status">
+          <div>
+            <p title={reason}>{t("暂时无法播放视频")}</p>
+            {reason && <p className="video-error-reason">{reason}</p>}
+            <div className="row-actions">
+              <button className="btn primary sm" onClick={() => { setEmbedFailed(false); setAttempt((n) => n + 1); playSoon(ep.id); }}>{t("重试")}</button>
+              {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
+              <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <InlineEmbedVideo key={`${ep.id}-${attempt}`} ep={ep} onFailed={(msg) => { setReason(msg); setEmbedFailed(true); }} />
+      )}
       {overlay}
     </div>
   );
   return (
     <div className={`video ${theater ? "theater" : ""}`}>
       {showingRecovery ? <div className="video-error" role="status">
-        <p title={reason}>{nativeBackup ? t("换一种方式播放") : t("暂时无法播放视频")}</p><div className="row-actions">
-          {embedBackup && <button className="btn primary sm" disabled={openingBackup} onClick={() => void openBackup()}><BrandGlyph name="play" size={17} />{t("在应用内观看")}</button>}
-          <button className="btn sm" onClick={() => { playSoon(ep.id); setMedia(null); setWebAttempt(-1); setAttempt(0); }}>{t("重试")}</button>
-          {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
-          {(STORE || !IS_MAC) && !onUnplayable && <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>}
+        <div>
+          <p title={reason}>{nativeBackup ? t("换一种方式播放") : t("暂时无法播放视频")}</p>
+          {reason && <p className="video-error-reason">{reason}</p>}
+          <div className="row-actions">
+            {embedBackup && <button className="btn primary sm" disabled={openingBackup} onClick={() => void openBackup()}><BrandGlyph name="play" size={17} />{t("在应用内观看")}</button>}
+            <button className="btn sm" onClick={() => { playSoon(ep.id); setMedia(null); setWebAttempt(-1); setAttempt(0); }}>{t("重试")}</button>
+            {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
+            {(STORE || !IS_MAC) && <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>}
+          </div>
         </div>
       </div> : route === "embed" ? <EmbedVideo ep={ep} onBlocked={fail} onError={fail} /> :
         media?.attempt === attempt ? (
@@ -552,7 +848,12 @@ export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
           <span className="big-play">{pending ? <Loader2 className="spin" /> : <Play fill="currentColor" />}</span>
         </button>}
       {overlay}
-      {theater && <button className="icon-btn theater-exit" aria-label={t("退出全屏")} onClick={() => toggleTheater(false)}><Minimize2 /></button>}
+      {theater && (
+        <>
+          <button className="icon-btn theater-tune" aria-label={t("字幕样式")} onClick={() => { selectionFeedback(); openSubtitleTune(true); }}><ALargeSmall size={19} /></button>
+          <button className="icon-btn theater-exit" aria-label={t("退出全屏")} onClick={() => toggleTheater(false)}><Minimize2 /></button>
+        </>
+      )}
     </div>
   );
 }
@@ -575,23 +876,64 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
   const host = useRef<HTMLDivElement>(null);
   const rate = useStore((s) => s.settings.playbackRate);
   const playerRef = useRef<any>(null);
+  const [hostIndex, setHostIndex] = useState(0);
+  useEffect(() => { setHostIndex(0); }, [ep.id]);
 
   useEffect(() => {
     let player: any, timer: number | undefined, disposed = false;
     let stalledAt = 0;
     let previousTime = -1;
+    let wantBgResume = false;
+    let bgResuming = false;
+    let bgGraceUntil = 0;
+    let bgRetryTimer: number | undefined;
+    let bgVerifyTimer: number | undefined;
+    let bgFailTimer: number | undefined;
+    const clearBgTimers = () => {
+      window.clearTimeout(bgRetryTimer);
+      window.clearTimeout(bgVerifyTimer);
+      window.clearTimeout(bgFailTimer);
+      bgRetryTimer = undefined;
+      bgVerifyTimer = undefined;
+      bgFailTimer = undefined;
+    };
+    const clearBgState = () => {
+      wantBgResume = false;
+      bgResuming = false;
+      bgGraceUntil = 0;
+      clearBgTimers();
+    };
+    const playerState = () => {
+      try { return player?.getPlayerState?.(); } catch { return -1; }
+    };
     const start = useStore.getState().current?.id === ep.id ? useStore.getState().time : ep.progress;
+    const embedHost = hostIndex === 0 ? "https://www.youtube.com" : "https://www.youtube-nocookie.com";
     const timeout = window.setTimeout(() => onBlocked(t("无法加载 YouTube 播放器，请检查网络或代理")), 15000);
     loadYouTube().then((YT) => {
       if (disposed || !host.current) return;
-      const mount = document.createElement("div");
-      host.current.appendChild(mount);
-      player = new YT.Player(mount, {
-        videoId: ep.videoId,
-        width: "100%",
-        height: "100%",
-        host: "https://www.youtube.com",
-        playerVars: { controls: 1, fs: 1, playsinline: 1, rel: 0, modestbranding: 1, cc_load_policy: 0, iv_load_policy: 3, start: Math.floor(Math.max(0, start)), origin: window.location.origin },
+      const iframe = document.createElement("iframe");
+      iframe.width = "100%";
+      iframe.height = "100%";
+      iframe.style.border = "0";
+      iframe.referrerPolicy = "strict-origin-when-cross-origin";
+      iframe.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen";
+      iframe.allowFullscreen = true;
+      const params = new URLSearchParams({
+        enablejsapi: "1",
+        controls: "1",
+        fs: "1",
+        playsinline: "1",
+        rel: "0",
+        modestbranding: "1",
+        cc_load_policy: "0",
+        iv_load_policy: "3",
+        start: String(Math.floor(Math.max(0, start))),
+        origin: window.location.origin,
+        widget_referrer: window.location.origin,
+      });
+      iframe.src = `${embedHost}/embed/${ep.videoId}?${params.toString()}`;
+      host.current.replaceChildren(iframe);
+      player = new YT.Player(iframe, {
         events: {
           onReady: () => {
             if (disposed) return;
@@ -599,15 +941,84 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
             playerRef.current = player;
             hideYouTubeCaptions(player);
             player.setPlaybackRate?.(useStore.getState().settings.playbackRate);
+            const play = () => {
+              clearBgState();
+              waiting(true);
+              if (IS_ANDROID && document.hidden && playerState() === 1) {
+                try { player.pauseVideo(); } catch { /* ignore */ }
+                bgRetryTimer = window.setTimeout(() => {
+                  bgRetryTimer = undefined;
+                  if (!disposed) try { player.playVideo(); } catch { /* ignore */ }
+                }, 120);
+                return;
+              }
+              player.playVideo();
+            };
+            const pause = () => {
+              clearBgState();
+              waiting(false);
+              const wasPlaying = playerState() === 1;
+              try { player.pauseVideo(); } catch { /* ignore */ }
+              if (!wasPlaying) useStore.setState({ playing: false });
+            };
             useStore.getState().set({
               length: player.getDuration?.() || ep.duration || 0,
               player: {
                 episodeId: ep.id,
-                seek: (t: number) => { player.seekTo(t, true); useStore.setState({ time: t }); player.playVideo(); },
-                toggle: () => (player.getPlayerState() === 1 ? player.pauseVideo() : (waiting(true), player.playVideo())),
-                play: () => { waiting(true); player.playVideo(); },
+                seek: (t: number) => { clearBgState(); player.seekTo(t, true); useStore.setState({ time: t }); player.playVideo(); },
+                toggle: () => (useStore.getState().playing || playerState() === 1 ? pause() : play()),
+                play,
+                pause,
                 setRate: (r: number) => player.setPlaybackRate(r),
                 toggleMute: () => { if (player.isMuted?.()) { player.unMute(); return false; } player.mute(); return true; },
+                onBackgroundPrepare: () => {
+                  if (!IS_ANDROID || disposed) return;
+                  const st = playerState();
+                  if (!useStore.getState().playing && st !== 1 && st !== 3) return;
+                  wantBgResume = true;
+                  bgResuming = false;
+                  bgGraceUntil = performance.now() + 3_500;
+                  clearBgTimers();
+                  try { player.pauseVideo(); } catch { /* ignore */ }
+                },
+                onBackgroundResume: () => {
+                  if (!IS_ANDROID || disposed || !wantBgResume) return;
+                  bgResuming = true;
+                  clearBgTimers();
+                  const before = Number(player.getCurrentTime?.() ?? 0);
+                  try { player.playVideo(); } catch { /* ignore */ }
+                  bgVerifyTimer = window.setTimeout(() => {
+                    bgVerifyTimer = undefined;
+                    if (disposed || !wantBgResume) return;
+                    const st = playerState();
+                    const now = Number(player.getCurrentTime?.() ?? 0);
+                    if (st === 1 && now > before + 0.05) {
+                      clearBgState();
+                      waiting(false);
+                      useStore.setState({ playing: true });
+                      return;
+                    }
+                    if (st === 1) {
+                      try { player.pauseVideo(); } catch { /* ignore */ }
+                      bgRetryTimer = window.setTimeout(() => {
+                        bgRetryTimer = undefined;
+                        if (!disposed && wantBgResume) try { player.playVideo(); } catch { /* ignore */ }
+                      }, 120);
+                    } else {
+                      try { player.playVideo(); } catch { /* ignore */ }
+                    }
+                    bgFailTimer = window.setTimeout(() => {
+                      bgFailTimer = undefined;
+                      if (disposed || !wantBgResume) return;
+                      const finalState = playerState();
+                      const finalTime = Number(player.getCurrentTime?.() ?? 0);
+                      const advancing = finalState === 1 && finalTime > before + 0.05;
+                      clearBgState();
+                      waiting(false);
+                      useStore.setState({ playing: advancing });
+                    }, 1_800);
+                  }, 700);
+                },
               },
             });
             timer = window.setInterval(() => {
@@ -628,17 +1039,32 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
           },
           onStateChange: (e: any) => {
             if (disposed) return;
+            if (e.data === 2 && IS_ANDROID && wantBgResume && performance.now() < bgGraceUntil) {
+              flushProgress(ep, player.getCurrentTime(), true, true);
+              return;
+            }
+            if (e.data === 1 && bgResuming) clearBgState();
             // 3 = buffering; -1/5 after a play request = still starting. 1 = playing.
             if (e.data === 3) waiting(true); else if (e.data === 1 || e.data === 2 || e.data === 0) waiting(false);
             useStore.getState().set({ playing: e.data === 1 });
             if (e.data === 1) hideYouTubeCaptions(player);
-            if (e.data === 2) void api.setProgress(ep.id, player.getCurrentTime());
-            if (e.data === 0) { void api.setProgress(ep.id, player.getDuration?.() ?? player.getCurrentTime()); playNext(); }
+            if (e.data === 2) flushProgress(ep, player.getCurrentTime(), true, true);
+            if (e.data === 0) {
+              const finalSec = player.getDuration?.() ?? player.getCurrentTime();
+              flushProgress(ep, finalSec, true, true);
+              markEnded(ep, finalSec);
+              scheduleAutoSync();
+              if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+            }
           },
           onError: (e: any) => {
             // 101/150: the owner disallows embedding. 152/153 are player/referrer problems on this side, not the owner's choice.
             if (disposed) return;
             console.warn("YouTube player error", e.data, ep.videoId);
+            if ([152, 153].includes(e.data) && hostIndex === 0) {
+              setHostIndex(1);
+              return;
+            }
             if ([100, 101, 150, 152, 153].includes(e.data)) onBlocked(e.data === 100 ? t("视频不存在或已设为私享")
               : e.data === 101 || e.data === 150 ? t("作者限制了嵌入播放")
               : t("YouTube 播放器加载失败（错误 {code}）", { code: e.data }));
@@ -649,13 +1075,15 @@ function EmbedVideo({ ep, onBlocked, onError }: { ep: Episode; onBlocked: (why: 
     }).catch((e) => { if (!disposed) onError(tr(String(e.message ?? e))); });
     return () => {
       disposed = true;
+      clearBgState();
       window.clearTimeout(timeout);
       window.clearInterval(timer);
       try { if (player?.getCurrentTime?.() > 0) void api.setProgress(ep.id, player.getCurrentTime()); player?.destroy?.(); } catch { /* already gone */ }
+      host.current?.replaceChildren();
       const s = useStore.getState();
       if (s.current?.id === ep.id && s.current.videoId && s.player?.episodeId === ep.id) s.set({ player: null, playing: false });
     };
-  }, [ep.id]);
+  }, [ep.id, hostIndex]);
 
   useEffect(() => { playerRef.current?.setPlaybackRate?.(rate); }, [rate]);
   return <div className="video-host" ref={host} />;
@@ -690,6 +1118,10 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
   const priming = useRef(false);
   const quietPause = useRef(false);
   const shouldPlay = useRef(false);
+  const wantBgResume = useRef(false);
+  const bgGraceUntil = useRef(0);
+  const bgTimer = useRef<number | undefined>(undefined);
+  const bgFailTimer = useRef<number | undefined>(undefined);
   const recoveredAt = useRef(0);
   const recovering = useRef<number | undefined>(undefined);
   const recentWaits = useRef<number[]>([]);
@@ -697,6 +1129,13 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
   const failure = useRef(onFail);
   const playing = useStore((s) => s.playing);
   failure.current = onFail;
+
+  const clearBgTimers = () => {
+    window.clearTimeout(bgTimer.current);
+    window.clearTimeout(bgFailTimer.current);
+    bgTimer.current = undefined;
+    bgFailTimer.current = undefined;
+  };
 
   const clearRecovery = () => {
     window.clearTimeout(recovering.current);
@@ -740,14 +1179,31 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
     el.muted = mayPrime;
     let hls: any;
     let active = true;
-    if (kind === "mp4" || el.canPlayType("application/vnd.apple.mpegurl")) el.src = src;
+    if (kind === "mp4") el.src = src;
+    else if (IS_MAC && el.canPlayType("application/vnd.apple.mpegurl")) el.src = src;
     else void import("hls.js").then(({ default: Hls }) => {
       if (!active) return;
-      if (!Hls.isSupported()) { onFail?.(); return; }
-      hls = new Hls();
-      hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean }) => { if (d.fatal) { hls.destroy(); hls = null; onFail?.(); } });
-      hls.loadSource(src);
-      hls.attachMedia(el);
+      if (Hls.isSupported()) {
+        let recoveries = 0;
+        hls = new Hls();
+        hls.on(Hls.Events.ERROR, (_: unknown, d: { fatal?: boolean; type?: string }) => {
+          if (!d.fatal) return;
+          if (recoveries < 2) {
+            recoveries++;
+            if (d.type === Hls.ErrorTypes.NETWORK_ERROR) { hls.startLoad(); return; }
+            if (d.type === Hls.ErrorTypes.MEDIA_ERROR) { hls.recoverMediaError(); return; }
+          }
+          hls.destroy();
+          hls = null;
+          onFail?.();
+        });
+        hls.loadSource(src);
+        hls.attachMedia(el);
+      } else if (el.canPlayType("application/vnd.apple.mpegurl")) {
+        el.src = src;
+      } else {
+        onFail?.();
+      }
     }).catch(() => { if (active) onFail?.(); });
     const ordinary = mediaHandle(el, ep.id);
     const takeControl = () => {
@@ -758,12 +1214,18 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
       quietPause.current = false;
     };
     const play = () => {
+      wantBgResume.current = false;
+      bgGraceUntil.current = 0;
+      clearBgTimers();
       takeControl();
       shouldPlay.current = true;
       window.clearTimeout(recovering.current);
       ordinary.play();
     };
     const pause = () => {
+      wantBgResume.current = false;
+      bgGraceUntil.current = 0;
+      clearBgTimers();
       shouldPlay.current = false;
       clearRecovery();
       clearStall();
@@ -776,11 +1238,53 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
       play, pause,
       toggle: () => shouldPlay.current ? pause() : play(),
       seek: (time: number) => {
+        wantBgResume.current = false;
+        bgGraceUntil.current = 0;
+        clearBgTimers();
         takeControl();
         clearRecovery();
         recentWaits.current = [];
         shouldPlay.current = true;
         ordinary.seek(time);
+      },
+      onBackgroundPrepare: () => {
+        if (!IS_ANDROID || !active) return;
+        if (!shouldPlay.current && el.paused) return;
+        wantBgResume.current = true;
+        bgGraceUntil.current = performance.now() + 3_500;
+        clearBgTimers();
+        quietPause.current = true;
+        el.pause();
+      },
+      onBackgroundResume: () => {
+        if (!IS_ANDROID || !active || !wantBgResume.current) return;
+        clearBgTimers();
+        quietPause.current = false;
+        shouldPlay.current = true;
+        void el.play().catch(() => {});
+        bgTimer.current = window.setTimeout(() => {
+          bgTimer.current = undefined;
+          if (!active || !wantBgResume.current || ref.current !== el) return;
+          if (!el.paused) {
+            wantBgResume.current = false;
+            bgGraceUntil.current = 0;
+            waiting(false);
+            useStore.setState({ playing: true });
+            return;
+          }
+          void el.play().catch(() => {});
+          bgFailTimer.current = window.setTimeout(() => {
+            bgFailTimer.current = undefined;
+            if (!active || !wantBgResume.current || ref.current !== el) return;
+            wantBgResume.current = false;
+            bgGraceUntil.current = 0;
+            if (el.paused) {
+              shouldPlay.current = false;
+              waiting(false);
+              useStore.setState({ playing: false });
+            }
+          }, 1_600);
+        }, 500);
       },
     };
     useStore.getState().set({ player: handle });
@@ -800,6 +1304,9 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
     if (priming.current) void el.play().catch(park);
     return () => {
       active = false;
+      wantBgResume.current = false;
+      bgGraceUntil.current = 0;
+      clearBgTimers();
       window.clearTimeout(timer);
       clearStall();
       clearRecovery();
@@ -827,13 +1334,26 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
           useStore.getState().set({ playing: true });
           if (e.currentTarget.readyState < 3) onStall(e.currentTarget);
         }}
-        onPlaying={() => { clearStall(); if (!priming.current && !quietPause.current && !ref.current?.paused) { useStore.setState({ playing: true }); waiting(false); } }}
+        onPlaying={() => {
+          clearStall();
+          if (!priming.current && !quietPause.current && !ref.current?.paused) {
+            wantBgResume.current = false;
+            bgGraceUntil.current = 0;
+            clearBgTimers();
+            useStore.setState({ playing: true });
+            waiting(false);
+          }
+        }}
         onWaiting={(e) => onStall(e.currentTarget)}
         onPause={(e) => {
           clearStall();
           const el = e.currentTarget as IOSVideo;
           if (priming.current || quietPause.current || !el.paused) return;
           const stillCurrent = useStore.getState().current?.id === ep.id && ref.current === el;
+          if (IS_ANDROID && wantBgResume.current && performance.now() < bgGraceUntil.current) {
+            if (stillCurrent) flushProgress(ep, el.currentTime, true, true);
+            return;
+          }
           if (IS_MAC && shouldPlay.current && stillCurrent && !el.ended && !document.hidden && !el.webkitDisplayingFullscreen) {
             const now = performance.now();
             if (recoveredAt.current && now - recoveredAt.current < 12_000) {
@@ -859,10 +1379,19 @@ function NativeVideo({ ep, src, kind, onFail }: { ep: Episode; src: string; kind
           if (stillCurrent) {
             waiting(false);
             useStore.setState({ playing: false });
-            void api.setProgress(ep.id, el.currentTime);
+            flushProgress(ep, el.currentTime, true, true);
           }
         }}
-        onEnded={(e) => { shouldPlay.current = false; clearStall(); clearRecovery(); void api.setProgress(ep.id, e.currentTarget.duration); playNext(); }}>
+        onEnded={(e) => {
+          shouldPlay.current = false;
+          clearStall();
+          clearRecovery();
+          const finalSec = e.currentTarget.duration || e.currentTarget.currentTime;
+          flushProgress(ep, finalSec, true, true);
+          markEnded(ep, finalSec);
+          scheduleAutoSync();
+          if (!consumeEndOfEpisodeSleepTimer()) void playNext();
+        }}>
         {cueTrack && <track key={cueTrack} kind="subtitles" srcLang="zh" label={t("双语字幕")} src={cueTrack} default />}
       </video>
       {IS_MAC ? <>
@@ -921,7 +1450,7 @@ function PlaybackRate({ rate }: { rate: number }) {
   </>;
 }
 
-export function Controls({ compact = false, leading, chapters }: { compact?: boolean; leading?: React.ReactNode; chapters?: Chapter[] }) {
+export function Controls({ compact = false, leading, trailing, chapters }: { compact?: boolean; leading?: React.ReactNode; trailing?: React.ReactNode; chapters?: Chapter[] }) {
   const current = useStore((s) => s.current);
   const { time, length, bufferedUntil, playing, player, settings, loadingSince } = useStore(useShallow((s) => ({ time: s.time, length: s.length, bufferedUntil: s.bufferedUntil, playing: s.playing, player: s.player, settings: s.settings, loadingSince: s.loadingSince })));
   const [drag, setDrag] = useState<number | null>(null);
@@ -989,6 +1518,7 @@ export function Controls({ compact = false, leading, chapters }: { compact?: boo
       </div>
       <span className="time">{length ? clock(length) : "--:--"}</span>
       <PlaybackRate rate={settings.playbackRate} />
+      {trailing}
     </div>
   );
 }

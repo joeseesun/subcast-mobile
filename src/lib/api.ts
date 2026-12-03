@@ -8,8 +8,9 @@ export interface ListenRow { day: string; hour: number; episodeId: string; showI
 
 export interface ShowHit { episode: Episode; field: "title" | "notes" | "transcript"; snippet: string; time?: number | null }
 export interface ICloudStatus { available: boolean; configured: boolean; mode: string; path: string; hasFile: boolean; note?: string | null }
-export interface BackendSyncSummary { backend: string; syncedAt: number; addedShows: number; removedShows: number; updatedEpisodes: number; updatedContent: number; uploaded: boolean; error?: string | null }
-export interface SyncStatus { icloud: ICloudStatus; lastIcloud?: BackendSyncSummary | null; lastWebdav?: BackendSyncSummary | null }
+export interface CloudPairingInfo { syncCode: string; qrUri: string; spaceId: string; cloudUrl?: string | null }
+export interface BackendSyncSummary { backend: string; syncedAt: number; addedShows: number; removedShows: number; updatedEpisodes: number; updatedContent: number; updatedAi?: number; uploaded: boolean; error?: string | null }
+export interface SyncStatus { icloud: ICloudStatus; cloudPaired?: boolean; lastCloud?: BackendSyncSummary | null; lastIcloud?: BackendSyncSummary | null; lastWebdav?: BackendSyncSummary | null }
 export interface SyncReport { results: BackendSyncSummary[]; showsChanged: boolean; settingsChanged: boolean; blobsChanged: boolean }
 
 export interface Show {
@@ -44,16 +45,21 @@ export interface Episode {
   showTitle?: string;
   /** Has a 乔木精读 article. */
   deep?: boolean;
+  watchedOverride?: "done" | "unseen" | null;
 }
 
 let blobMutatedHook: ((episodeId: string, kind: string) => void) | null = null;
 export function setBlobMutatedHook(fn: (episodeId: string, kind: string) => void) {
   blobMutatedHook = fn;
 }
+let keyMutatedHook: ((provider: string) => void) | null = null;
+export function setKeyMutatedHook(fn: (provider: string) => void) {
+  keyMutatedHook = fn;
+}
 
 export interface Segment { start: number; end: number; text: string }
 export interface Transcript { episodeId: string; source: string; language: string; segments: Segment[] }
-export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number }
+export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
 export interface Provider { id: string; name: string; protocol: "openai" | "anthropic" | "cli"; baseUrl: string; model: string; needsKey: boolean; keyUrl?: string; models?: string[]; group?: "relay" | "provider" | "local" | "cli" }
 export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
@@ -61,6 +67,11 @@ export interface ChatMessage { role: "user" | "assistant"; content: string; /** 
 
 /** An episode saved for offline listening. */
 export interface Saved { episodeId: string; path: string; bytes: number; savedAt: number; cached: boolean }
+
+export interface IndexedShow { id: string; title: string; count: number }
+export interface LibraryStats { indexedEpisodes: number; indexedShows: number; shows: IndexedShow[] }
+export interface SearchLibraryOpts { limit?: number; showIds?: string[]; sinceMs?: number; mode?: "all" | "highlights" | "overview"; extraTerms?: string[] }
+export interface LibraryHit { episode: Episode; showTitle: string; source: "transcript" | "deep" | "summary" | "quote" | "note" | "title"; time?: number; snippet: string; score: number }
 
 export interface AsrEvent { episodeId: string; stage: "download" | "transcribe" | "segment" | "done" | "error"; progress: number; message?: string; segment?: Segment }
 
@@ -75,7 +86,13 @@ function qiaomuDetail(episodeId: string) {
 }
 
 export const api = {
-  addSubscription: (input: string) => invoke<{ show?: Show; episode?: Episode }>("add_subscription", { input }),
+  addSubscription: (input: string, opts?: { htmlUrl?: string; title?: string }) =>
+    invoke<{ show?: Show; episode?: Episode }>("add_subscription", {
+      input,
+      htmlUrl: opts?.htmlUrl,
+      title: opts?.title,
+    }),
+  youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
   refreshShow: (id: string) => invoke<Show>("refresh_show", { id }),
   refreshAll: () => invoke<{ shows: number; newEpisodes: number; skipped: boolean }>("refresh_all"),
   listShows: () => invoke<Show[]>("list_shows"),
@@ -86,22 +103,34 @@ export const api = {
   getEpisode: (id: string) => invoke<Episode | null>("get_episode", { id }),
   removeShow: (id: string) => invoke<void>("remove_show", { id }),
   setProgress: (id: string, seconds: number) => invoke<void>("set_progress", { id, seconds }),
+  setWatched: (id: string, watched: "done" | "unseen" | null) => invoke<void>("set_watched", { id, watched }),
+  markShowWatched: (showId: string) => invoke<number>("mark_show_watched", { showId }),
   searchShow: (showId: string, query: string) => invoke<ShowHit[]>("search_show", { showId, query }),
+  libraryStats: () => invoke<LibraryStats>("library_stats"),
+  searchLibrary: (query: string, opts?: SearchLibraryOpts) => invoke<LibraryHit[]>("search_library", {
+    query,
+    limit: opts?.limit,
+    showIds: opts?.showIds,
+    sinceMs: opts?.sinceMs,
+    mode: opts?.mode,
+    extraTerms: opts?.extraTerms,
+  }),
   searchPodcasts: (term: string, country?: string) => invoke<SearchResult[]>("search_podcasts", { term, country }),
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
-  fetchOfficialTranscript: (episodeId: string) => invoke<Transcript | null>("fetch_official_transcript", { episodeId }),
+  fetchOfficialTranscript: (episodeId: string, lang?: string) => invoke<Transcript | null>("fetch_official_transcript", { episodeId, lang }),
+  officialTranscriptDoc: (episodeId: string) => invoke<string | null>("official_transcript_doc", { episodeId }),
   transcribe: (episodeId: string, model: string, language: string, cloud?: CloudAsr) => invoke<Transcript>("transcribe", { episodeId, model, language, cloud: cloud ?? null }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   /** Phones transcribe in the cloud only: one stand-in "model" that is always ready (the service is settings.asrEngine). */
   asrModels: async (): Promise<ModelInfo[]> => [{ id: "cloud", name: "云端识别", sizeMb: 0, note: "", installed: true }], // i18n-ignore (stand-in, never shown)
   logListen: (episodeId: string, showId: string, seconds: number, translated: boolean) => invoke<void>("log_listen", { episodeId, showId, seconds, translated }),
   listeningStats: (since: string) => invoke<ListenRow[]>("listening_stats", { since }),
-  sharedTranscript: (episodeId: string) => invoke<Transcript | null>("shared_transcript", { episodeId }),
+  sharedTranscript: (episodeId: string, lang?: string) => invoke<Transcript | null>("shared_transcript", { episodeId, lang }),
   /** The ids (of these) the shared library has subtitles for. */
-  sharedExists: (episodeIds: string[]) => invoke<string[]>("shared_exists", { episodeIds }),
+  sharedExists: (episodeIds: string[], lang?: string) => invoke<string[]>("shared_exists", { episodeIds, lang }),
   /** A 导读 someone shared (saved as this episode's own when found). */
-  sharedGuide: (episodeId: string) => invoke<string | null>("shared_guide", { episodeId }),
-  shareGuide: (episodeId: string, text: string, model: string) => invoke<string>("share_guide", { episodeId, text, model }),
+  sharedGuide: (episodeId: string, lang?: string) => invoke<string | null>("shared_guide", { episodeId, lang }),
+  shareGuide: (episodeId: string, text: string, model: string, lang?: string) => invoke<string>("share_guide", { episodeId, text, model, lang }),
   getBlob: (episodeId: string, kind: string) => invoke<string | null>("get_blob", { episodeId, kind }),
   setBlob: async (episodeId: string, kind: string, data: string) => {
     await invoke<void>("set_blob", { episodeId, kind, data });
@@ -109,7 +138,10 @@ export const api = {
   },
   getSettings: () => invoke<unknown>("get_settings"),
   setSettings: (settings: unknown) => invoke<void>("set_settings", { settings }),
-  setApiKey: (provider: string, key: string) => invoke<void>("set_api_key", { provider, key }),
+  setApiKey: async (provider: string, key: string) => {
+    await invoke<void>("set_api_key", { provider, key });
+    keyMutatedHook?.(provider);
+  },
   hasApiKey: (provider: string) => invoke<boolean>("has_api_key", { provider }),
   /** Free Google translation with a persistent cache (no model needed). */
   previewShow: (input: string) => invoke<{ show: Show; episodes: Episode[]; fetchedAt: number }>("preview_show", { input }),
@@ -124,14 +156,15 @@ export const api = {
   ttsSpeak: (text: string, voice: string, resource?: string) => invoke<string>("tts_speak", { text, voice, resource }),
   /** The loopback address that plays podcast audio through the app (proxy, then direct), for a host the player refused. */
   audioStream: (url: string) => invoke<string>("audio_stream", { url }),
+  youtubeAudio: (videoId: string) => invoke<{ url: string }>("youtube_stream", { videoId, mode: "audio", fresh: true }),
   youtubeStream: (videoId: string, mode: "native-hls" | "proxy-hls" | "relay-hls" | "relay-mp4" | "mp4", fresh = false) => invoke<{ url: string; kind: "hls" | "mp4" }>("youtube_stream", { videoId, mode, fresh }),
   uiReady: () => invoke<{ shell: string; build: number | null }>("ui_ready"),
-  shareTranslation: (episodeId: string, engine: string, model: string) => invoke<string>("share_translation", { episodeId, engine, model }),
+  shareTranslation: (episodeId: string, engine: string, model: string, lang?: string) => invoke<string>("share_translation", { episodeId, engine, model, lang }),
   exportOpml: () => invoke<string>("export_opml"),
   refreshConfig: () => invoke<void>("refresh_config"),
   prepareYoutube: () => invoke<void>("prepare_youtube"),
   youtubeTracks: (episodeId: string) => invoke<{ language: string; auto: boolean }[]>("youtube_tracks", { episodeId }),
-  useYoutubeTrack: (episodeId: string, language: string, auto: boolean) => invoke<Transcript>("use_youtube_track", { episodeId, language, auto }),
+  useYoutubeTrack: (episodeId: string, language: string, auto: boolean, lang?: string) => invoke<Transcript>("use_youtube_track", { episodeId, language, auto, lang }),
   translateTexts: (texts: string[], target = "zh-CN") => invoke<string[]>("translate_texts", { texts, target }),
   downloadEpisode: (episodeId: string) => invoke<Saved>("download_episode", { episodeId }),
   listDownloads: () => invoke<Saved[]>("list_downloads"),
@@ -141,13 +174,22 @@ export const api = {
   clearTemp: () => invoke<void>("clear_temp"),
   fullNotes: (episodeId: string) => invoke<string | null>("full_notes", { episodeId }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncCloudInfo: (cloudUrl?: string) => invoke<CloudPairingInfo | null>("sync_cloud_info", { cloudUrl }),
+  syncCloudCreate: (cloudUrl?: string) => invoke<CloudPairingInfo>("sync_cloud_create", { cloudUrl }),
+  syncCloudJoin: (input: string, cloudUrl?: string) => invoke<CloudPairingInfo>("sync_cloud_join", { input, cloudUrl }),
+  syncCloudLeave: (deleteRemote?: boolean, cloudUrl?: string) => invoke<void>("sync_cloud_leave", { deleteRemote, cloudUrl }),
   syncIcloudPickFolder: () => invoke<SyncStatus | null>("sync_icloud_pick_folder"),
   syncIcloudClearFolder: () => invoke<SyncStatus>("sync_icloud_clear_folder"),
   syncWebdavTest: (url: string, path: string, username: string, password?: string) => invoke<string>("sync_webdav_test", { url, path, username, password }),
-  syncRun: (target?: "icloud" | "webdav") => invoke<SyncReport>("sync_run", { target }),
+  syncRun: (target?: "cloud" | "icloud" | "webdav") => invoke<SyncReport>("sync_run", { target }),
+  takePendingUrls: () => invoke<string[]>("take_pending_urls"),
 };
 
 let llmCounter = 0;
+let thinkingModeGetter: (() => "off" | "auto" | "high") | null = null;
+export function setThinkingModeGetter(fn: () => "off" | "auto" | "high") {
+  thinkingModeGetter = fn;
+}
 
 /** Streams one model reply. `onDelta` receives the text so far. */
 export async function llmChat(opts: {
@@ -156,6 +198,7 @@ export async function llmChat(opts: {
   messages: ChatMessage[];
   maxTokens?: number;
   jsonMode?: boolean;
+  thinkingMode?: "off" | "auto" | "high";
   onDelta?: (full: string) => void;
   signal?: AbortSignal;
 }): Promise<string> {
@@ -173,6 +216,7 @@ export async function llmChat(opts: {
   opts.signal?.addEventListener("abort", abort);
   try {
     const { id, protocol, baseUrl, model } = opts.provider;
+    const thinkingMode = opts.thinkingMode ?? thinkingModeGetter?.() ?? "off";
     return await invoke<string>("llm_chat", {
       requestId,
       provider: { id, protocol, baseUrl, model },
@@ -180,6 +224,7 @@ export async function llmChat(opts: {
       messages: opts.messages,
       maxTokens: opts.maxTokens,
       jsonMode: opts.jsonMode,
+      thinkingMode,
     });
   } finally {
     unlisten?.();

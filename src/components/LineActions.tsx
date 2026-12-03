@@ -4,9 +4,10 @@
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
-import { Bookmark, BookmarkCheck, ChevronRight, Copy, Image as ImageIcon, MessageCircle, Play } from "lucide-react";
+import { Bookmark, BookmarkCheck, ChevronRight, Copy, Image as ImageIcon, MessageCircle, Play, RefreshCw } from "lucide-react";
 import type { Episode } from "../lib/api";
 import { clock } from "../lib/format";
+import { needsTranslation, retranslateLine, useJobs } from "../lib/jobs";
 import { showName } from "../lib/picks";
 import { lineSaved, lineText, removeNote, toggleNoteOnLine, useNotes, type Note } from "../lib/notes";
 import { selectionFeedback } from "../lib/feedback";
@@ -36,6 +37,7 @@ export function LineActions() {
 
 function LineSheet({ ep, index }: { ep: Episode; index: number }) {
   const line = lineText(ep, index)!;
+  const transcript = useJobs((s) => s.transcripts[ep.id]);
   useNotes((s) => s.notes); // re-render when saved state changes
   const saved = lineSaved(ep, index);
   const close = () => useLineSheet.setState({ open: null });
@@ -66,6 +68,11 @@ function LineSheet({ ep, index }: { ep: Episode; index: number }) {
       <button className="line-act" onClick={act(() => window.dispatchEvent(new CustomEvent("subcast-ask-selection", { detail: line.orig || line.zh })))}>
         <MessageCircle size={20} aria-hidden /><span>{t("问问这句")}</span>
       </button>
+      {transcript && needsTranslation(transcript) && (
+        <button className="line-act" onClick={act(() => { void retranslateLine(ep, transcript, index); })}>
+          <RefreshCw size={20} aria-hidden /><span>{t("重新翻译这句")}</span>
+        </button>
+      )}
     </div>
   </MobileSheet>;
 }
