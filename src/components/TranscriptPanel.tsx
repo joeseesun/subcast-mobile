@@ -7,20 +7,25 @@ import { SkeletonLines } from "./Skeleton";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { flushSync } from "react-dom";
-import { ALargeSmall, ArrowLeftRight, BookA, Check, ChevronRight, Languages, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { ALargeSmall, ArrowLeftRight, BookA, Check, ChevronRight, Copy, Languages, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { openSubtitleTune } from "./SubtitleTuneSheet";
 import { AsrKeyGuide, StoreYoutubeNoTranscriptCard } from "./AiEmptyGuide";
 import { Modal } from "./Chrome";
 import { BrandGlyph } from "./BrandGlyph";
 import { MobileSheet, presentNativeChoices } from "./MobileSheet";
 import { selectionFeedback } from "../lib/feedback";
+import { exportSubtitleContent } from "../lib/exportMd";
 import type { EpisodeContext } from "../lib/ai";
+import { recordShowGlossary } from "../lib/showGlossary";
 import { CassetteArt, FlatLineArt, TrayArt, WaveToTextArt } from "./Illustrations";
 import { bytes } from "../lib/offline";
 import { api, errorText, rawErrorText, type Episode, type ModelInfo, type Segment } from "../lib/api";
 import { clock } from "../lib/format";
 import { focusIfKeyboard } from "../lib/focus";
 import { generateTranscript, loadTranscript, llmReady, loadTranslation, needsTranslation, stopTranslation, switchYoutubeTrack, translateEpisode, useJobs } from "../lib/jobs";
+import { useLive } from "../lib/liveTranslate";
+import { machineFor, usePlaceholders } from "../lib/machinePlaceholder";
+import { pauseRefine, resumeRefine, useRefine } from "../lib/refineJob";
 import { untranslatedIndices } from "../lib/translationCheck";
 import { providerFor, useStore } from "../store";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type Settings } from "../lib/settings";
@@ -139,6 +144,7 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   const official = useJobs((s) => s.officialChecked[ep.id]);
   const officialError = useJobs((s) => s.officialError[ep.id]);
   const translation = useJobs((s) => s.translations[ep.id]);
+  const refine = useRefine((s) => s[ep.id]);
   const notedLines = useNotes(notedKeys(ep.id));
   const { settings, saveSettings, current, openSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, current: s.current, openSettings: s.openSettings })));
   const isCurrent = current?.id === ep.id;
@@ -154,6 +160,21 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
   const [hit, setHit] = useState(0);
   const [startError, setStartError] = useState<string | null>(null);
   const [canUpgrade, setCanUpgrade] = useState(false);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const copyAllTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (copyAllTimer.current != null) window.clearTimeout(copyAllTimer.current); }, []);
+  useEffect(() => { setCopiedAll(false); }, [ep.id]);
+  const copyAll = useCallback(() => {
+    const res = exportSubtitleContent(ep, "txt");
+    if (!res) return;
+    selectionFeedback();
+    void navigator.clipboard.writeText(res.text).then(() => {
+      setCopiedAll(true);
+      if (copyAllTimer.current != null) window.clearTimeout(copyAllTimer.current);
+      copyAllTimer.current = window.setTimeout(() => setCopiedAll(false), 1400);
+      useStore.getState().notify(t("字幕已复制"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  }, [ep]);
   const [showLineTip, setShowLineTip] = useState(() => {
     try { return localStorage.getItem("subcast-line-tip") !== "1"; } catch { return false; }
   });
@@ -265,16 +286,37 @@ export function TranscriptPanel({ ep }: { ep: Episode }) {
       <ALargeSmall size={18} />
     </button>
     {transcript.source.startsWith("youtube") && <TrackPicker ep={ep} language={transcript.language} auto={transcript.source === "youtube-auto"} />}
+    {total > 0 && (
+      <button type="button" className="icon-btn" aria-label={t("复制全文")} title={copiedAll ? t("已复制") : t("复制全文")} onClick={copyAll}>
+        {copiedAll ? <Check size={15} className="copy-check-svg" /> : <Copy size={15} />}
+      </button>
+    )}
     <button className="icon-btn" title={t("搜索文稿（⌘F）")} onClick={startSearch}><Search size={15} /></button>
     {wantsZh && canUpgrade && <PanelMenu ep={ep} onRetranslate={() => start("llm", true)} />}
   </>;
   const source = sourceLabel(transcript.source);
+
+  const refineTag = refine && (refine.phase === "running" || refine.phase === "paused" || refine.phase === "done") ? (
+    <button
+      type="button"
+      className={`refine-tag ${refine.phase}`}
+      disabled={refine.phase === "done"}
+      title={refine.phase === "running" ? t("后台精修中，点击暂停") : refine.phase === "paused" ? t("点击继续后台精修") : t("已完成情景精修")}
+      onClick={() => (refine.phase === "running" ? pauseRefine(ep.id) : resumeRefine(ep.id))}
+    >
+      {refine.phase === "done" ? <Check size={12} aria-hidden /> : <span className="dot" aria-hidden />}
+      {refine.phase !== "done" && (
+        <span>{refine.phase === "paused" ? t("已暂停精修") : t("精修 {done}/{total}", { done: refine.done, total: refine.total })}</span>
+      )}
+    </button>
+  ) : null;
 
   const status = (
     <StatusLine
       left={wantsZh ? modeControl : <span className="source-tag">{source}</span>}
       text=""
       title={wantsZh ? `${source} · ${engineName}` : source}
+      action={refineTag}
       right={searchBtn}
     />
   );
@@ -411,7 +453,7 @@ function Glossary({ ep, onRetranslate, onClose }: { ep: Episode; onRetranslate: 
   const setOpen = (v: boolean) => { setOpenRaw(v); if (!v) onClose(); };
   useEffect(() => { void load(); }, []);
   const [ctx, setCtx] = useState<EpisodeContext | null>(null);
-  const [rows, setRows] = useState<{ src: string; zh: string; user?: boolean }[]>([]);
+  const [rows, setRows] = useState<{ src: string; zh: string; meaning?: string; user?: boolean }[]>([]);
   useLang((s) => s.lang);
   const load = async () => {
     let c: EpisodeContext | null = null;
@@ -419,9 +461,10 @@ function Glossary({ ep, onRetranslate, onClose }: { ep: Episode; onRetranslate: 
     setCtx(c); setRows(c?.terms ?? []); setOpen(true);
   };
   const save = async (andRetranslate: boolean) => {
-    const terms = rows.map((r) => ({ src: r.src.trim(), zh: r.zh.trim(), user: true })).filter((r) => r.src && r.zh);
+    const terms = rows.map((r) => ({ src: r.src.trim(), zh: r.zh.trim(), ...(r.meaning ? { meaning: r.meaning } : {}), user: true })).filter((r) => r.src && r.zh);
     const next: EpisodeContext = { summary: ctx?.summary ?? "", speakers: ctx?.speakers ?? [], terms, basis: ctx?.basis };
     await api.setBlob(ep.id, "ctx", JSON.stringify(next));
+    void recordShowGlossary(ep.showId, ep.id, next);
     setOpen(false);
     if (andRetranslate) onRetranslate();
   };
@@ -556,11 +599,14 @@ function AsrProgressView({
   onOpenSwitch: (trigger: HTMLButtonElement) => void;
   onCancel: () => void;
 }) {
+  const liveTrack = useLive((s) => s[ep.id]);
+  const placeholders = usePlaceholders((s) => s[ep.id]);
   const isDecode = asr.stage === "transcribe" && /正在解码音频|解码/.test(asr.message ?? "");
   const pct = Math.max(0, Math.min(100, Math.round(asr.progress * 100)));
   const isIndeterminate = asr.progress <= 0.01 && (asr.stage === "download" || isDecode);
+  const liveSegs = liveTrack?.lines.length ? liveTrack.lines : asr.live;
 
-  if (asr.live.length > 0) {
+  if (liveSegs.length > 0) {
     const label = ep.duration
       ? t("正在识别 · {elapsed} / {total}", { elapsed: clock(asr.progress * ep.duration), total: clock(ep.duration) })
       : t("正在识别");
@@ -578,12 +624,20 @@ function AsrProgressView({
           <div className="asr-live-track" aria-hidden><div style={{ width: `${Math.max(2, pct)}%` }} /></div>
         </div>
         <div className="lines">
-          {asr.live.map((s, i) => (
-            <div className="line live" key={i} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
-              <span className="line-time">{clock(s.start)}</span>
-              <div className="line-text"><p className="orig">{s.text}{i === asr.live.length - 1 && <span className="live-caret" aria-hidden />}</p></div>
-            </div>
-          ))}
+          {liveSegs.map((s, i) => {
+            const liveZh = liveTrack?.items[i];
+            const ph = !liveZh && liveTrack?.translate ? machineFor(placeholders, s.text) : undefined;
+            const isLast = i === liveSegs.length - 1;
+            return (
+              <div className="line live" key={`${s.start}-${i}`} role="button" tabIndex={0} onClick={() => isCurrent && onSeek(s.start)}>
+                <span className="line-time">{clock(s.start)}</span>
+                <div className="line-text">
+                  {liveZh ? <p className="zh">{liveZh}</p> : ph ? <p className="zh machine">{ph}</p> : null}
+                  <p className="orig">{s.text}{isLast && <span className="live-caret" aria-hidden />}</p>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     );

@@ -1,10 +1,13 @@
 // Actions on Q&A messages (copy three ways, retry, edit, delete) and the conversation history sheet.
 import { useState, type ReactNode } from "react";
-import { Check, ChevronDown, Copy, History, Pencil, RefreshCw, Trash2, Download } from "lucide-react";
+import { Check, ChevronDown, Copy, FileDown, History, Pencil, RefreshCw, Trash2, Download } from "lucide-react";
 import type { ChatMessage, Episode } from "../lib/api";
+import { errorText } from "../lib/api";
+import { exportChatPdf } from "../lib/exportPdf";
 import { date } from "../lib/format";
 import { t } from "../lib/i18n";
 import { showName } from "../lib/picks";
+import { IS_IOS } from "../lib/platform";
 import { selectionFeedback } from "../lib/feedback";
 import { useStore } from "../store";
 import { MobileSheet } from "./MobileSheet";
@@ -38,7 +41,7 @@ export function copyText(md: string, kind: CopyKind, ep: Episode): string {
   return `${body.trim()}\n\n${t("来源：")}${show}${ep.title}${src ? `\n${src}` : ""}`;
 }
 
-async function toClipboard(text: string) {
+export async function toClipboard(text: string) {
   try { await navigator.clipboard.writeText(text); useStore.getState().notify(t("已复制")); }
   catch { useStore.getState().notify(t("复制失败，请重试")); }
 }
@@ -48,7 +51,7 @@ function Act({ icon, label, onClick }: { icon: ReactNode; label: string; onClick
 }
 
 /** Copy button with a mobile sheet for copy variants: with timestamps, without, or Markdown with source. */
-function CopyMenu({ text, ep }: { text: string; ep: Episode }) {
+export function CopyMenu({ text, ep, className = "msg-act" }: { text: string; ep: Episode; className?: string }) {
   const [open, setOpen] = useState(false);
   const [done, setDone] = useState(false);
   const copy = (kind: CopyKind) => {
@@ -60,8 +63,8 @@ function CopyMenu({ text, ep }: { text: string; ep: Episode }) {
   };
   return (
     <div className="msg-copy">
-      <button type="button" className="msg-act" title={t("复制（带时间戳）")} aria-label={t("复制（带时间戳）")} onClick={() => copy("stamps")}>{done ? <Check size={15} /> : <Copy size={15} />}</button>
-      <button type="button" className="msg-act caret" title={t("更多复制方式")} aria-label={t("更多复制方式")} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}><ChevronDown size={13} /></button>
+      <button type="button" className={className} title={t("复制（带时间戳）")} aria-label={t("复制（带时间戳）")} onClick={() => copy("stamps")}>{done ? <Check size={15} /> : <Copy size={15} />}</button>
+      <button type="button" className={`${className} caret`} title={t("更多复制方式")} aria-label={t("更多复制方式")} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}><ChevronDown size={13} /></button>
       {open && (
         <MobileSheet title={t("更多复制方式")} onClose={() => setOpen(false)}>
           <button onClick={() => copy("stamps")}><Copy size={18} /><span>{t("复制，保留时间戳")}</span></button>
@@ -120,6 +123,13 @@ export function HistoryMenu({ archive, ep, current, onRestore, onDelete }: { arc
             </div>
           ))}
           {current.length > 0 && <button type="button" onClick={() => { setOpen(false); selectionFeedback(); void toClipboard(exportChat(current, ep)); }}><Download size={18} /><span>{t("复制当前对话为 Markdown")}</span></button>}
+          {IS_IOS && current.length > 0 && (
+            <button type="button" onClick={() => {
+              setOpen(false);
+              selectionFeedback();
+              void exportChatPdf(current, ep).catch((err) => useStore.getState().notify(t("导出 PDF 失败：{error}", { error: errorText(err) })));
+            }}><FileDown size={18} /><span>{t("导出当前对话为 PDF")}</span></button>
+          )}
         </MobileSheet>
       )}
     </div>

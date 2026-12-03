@@ -7,7 +7,7 @@ import { generateAiChapters } from "./ai";
 import { buildAiTranscript, formatEpisodeContextBlock, resolveEpisodeAiContext } from "./episodeContext";
 import { selectionFeedback } from "./feedback";
 import { clock, notesText } from "./format";
-import { t } from "./i18n";
+import { lang, t } from "./i18n";
 import { useJobs } from "./jobs";
 import { showName } from "./picks";
 import { scheduleAutoSync } from "./sync";
@@ -42,11 +42,17 @@ export async function loadAiChapters(episodeId: string): Promise<Chapter[]> {
   if (existing) return existing;
   try {
     const raw = await api.getBlob(episodeId, "ai-chapters");
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as Chapter[];
-    if (Array.isArray(parsed) && parsed.length) {
-      useAiChapters.setState((s) => ({ byId: { ...s.byId, [episodeId]: parsed } }));
-      return parsed;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Chapter[];
+      if (Array.isArray(parsed) && parsed.length) {
+        useAiChapters.setState((s) => ({ byId: { ...s.byId, [episodeId]: parsed } }));
+        return parsed;
+      }
+    }
+    const shared = await api.sharedChapters(episodeId, lang()).catch(() => null);
+    if (Array.isArray(shared) && shared.length) {
+      useAiChapters.setState((s) => ({ byId: { ...s.byId, [episodeId]: shared } }));
+      return shared;
     }
   } catch { /* ignore */ }
   return [];
@@ -107,6 +113,7 @@ export async function generateChaptersForEpisode(ep: Episode): Promise<Chapter[]
     if (!chapters.length) throw new Error(t("模型没有返回有效章节"));
     useAiChapters.setState((st) => ({ byId: { ...st.byId, [ep.id]: chapters } }));
     await api.setBlob(ep.id, "ai-chapters", JSON.stringify(chapters));
+    void api.shareChapters(ep.id, chapters, `${provider.name} · ${provider.model}`, lang()).catch(() => {});
     scheduleAutoSync();
     selectionFeedback();
     s.notify(t("已生成 {n} 个 AI 章节", { n: chapters.length }));

@@ -121,6 +121,63 @@ fn anthropic_url(base: &str) -> String {
     if b.ends_with("/messages") { b.to_string() } else if b.ends_with("/v1") { format!("{b}/messages") } else { format!("{b}/v1/messages") }
 }
 
+// ---- prompt caching ------------------------------------------------------------------------------------------
+
+fn cache_min_tokens(model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    let has = |xs: &[&str]| xs.iter().any(|x| m.contains(x));
+    if has(&["opus-4-5", "opus-4.5", "opus-4-6", "opus-4.6", "haiku-4-5", "haiku-4.5"]) { 4096 }
+    else if has(&["opus-4-7", "opus-4.7", "haiku-3-5", "3-5-haiku"]) { 2048 }
+    else if has(&["opus-5", "fable", "mythos", "sonnet-5-5", "sonnet-5.5", "haiku-5"]) { 512 }
+    else if has(&["opus-4", "sonnet-4", "sonnet-5"]) { 1024 }
+    else { 4096 }
+}
+
+const CACHE_CHARS_PER_TOKEN: usize = 4;
+
+fn cache_system(model: &str, system: &str) -> bool {
+    system.chars().count() >= cache_min_tokens(model) * CACHE_CHARS_PER_TOKEN
+}
+
+fn anthropic_system(model: &str, system: &str) -> Value {
+    if cache_system(model, system) {
+        json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }])
+    } else {
+        json!(system)
+    }
+}
+
+fn wants_stream_usage(base_url: &str) -> bool {
+    let b = base_url.to_ascii_lowercase();
+    b.contains("api.deepseek.com") || b.contains("api.openai.com")
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 }
+
+impl Usage {
+    fn absorb(&mut self, event: &Value) {
+        for u in [&event["message"]["usage"], &event["usage"]] {
+            if !u.is_object() { continue; }
+            let n = |keys: &[&str]| keys.iter().find_map(|k| k.split('.').fold(Some(u), |v, part| v.map(|v| &v[part])).and_then(Value::as_u64));
+            let hit = n(&["cache_read_input_tokens", "prompt_cache_hit_tokens", "prompt_tokens_details.cached_tokens"]);
+            let input = n(&["input_tokens"]).or_else(|| n(&["prompt_tokens"]).map(|p| p.saturating_sub(hit.unwrap_or(0))));
+            let set = |field: &mut u64, v: Option<u64>| if let Some(v) = v { *field = (*field).max(v) };
+            set(&mut self.input, input);
+            set(&mut self.output, n(&["output_tokens", "completion_tokens"]));
+            set(&mut self.cache_read, hit);
+            set(&mut self.cache_write, n(&["cache_creation_input_tokens"]));
+        }
+    }
+
+    fn line(&self, model: &str) -> Option<String> {
+        if *self == Usage::default() { return None; }
+        let prompt = self.input + self.cache_read + self.cache_write;
+        let hit = if prompt > 0 { self.cache_read * 100 / prompt } else { 0 };
+        Some(format!("llm usage {model}: input={} cache_read={} cache_write={} output={} hit={hit}%", self.input, self.cache_read, self.cache_write, self.output))
+    }
+}
+
 fn api_error(status: u16, body: &str) -> anyhow::Error {
     let msg = serde_json::from_str::<Value>(body)
         .ok()
@@ -206,7 +263,7 @@ pub async fn chat_with_thinking(
             tries += 1;
             let req = if anthropic {
                 let msgs: Vec<Value> = messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
-                let mut body = json!({ "model": p.model, "max_tokens": budget, "system": system, "messages": msgs, "stream": true });
+                let mut body = json!({ "model": p.model, "max_tokens": budget, "system": anthropic_system(&p.model, system), "messages": msgs, "stream": true });
                 if thinking_mode == "high" {
                     body["thinking"] = json!({ "type": "enabled", "budget_tokens": 16_384 });
                 }
@@ -219,6 +276,9 @@ pub async fn chat_with_thinking(
                 let mut msgs = vec![json!({"role": "system", "content": system})];
                 msgs.extend(messages.iter().map(|m| json!({"role": m.role, "content": m.content})));
                 let mut body = json!({ "model": p.model, "messages": msgs, "stream": true });
+                if wants_stream_usage(&base) {
+                    body["stream_options"] = json!({ "include_usage": true });
+                }
                 if !omit_max_tokens {
                     body[if completion_tokens { "max_completion_tokens" } else { "max_tokens" }] = json!(budget);
                 }
@@ -274,6 +334,7 @@ pub async fn chat_with_thinking(
         let mut think = ThinkFilter::default();
         let (mut thought, mut cut, mut streamed) = (false, false, false);
         let mut raw = String::new();
+        let mut usage = Usage::default();
         while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::Relaxed) { return Err(anyhow!("已停止")); }
             lines.push(&chunk.map_err(|e| anyhow!("连接中断：{e}"))?);
@@ -284,6 +345,7 @@ pub async fn chat_with_thinking(
                 let data = data.trim();
                 if data == "[DONE]" { break; }
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                usage.absorb(&v);
                 let piece = if anthropic {
                     if v["delta"]["thinking"].is_string() { thought = true; }
                     if v["delta"]["stop_reason"].as_str() == Some("max_tokens") { cut = true; }
@@ -309,6 +371,7 @@ pub async fn chat_with_thinking(
         if !streamed {
             let rest = lines.rest();
             let v: Value = serde_json::from_str(format!("{raw}{rest}").trim()).unwrap_or(Value::Null);
+            usage.absorb(&v);
             if let Some(e) = v["error"]["message"].as_str() { return Err(anyhow!("模型服务出错：{e}")); }
             let msg = &v["choices"][0]["message"];
             if msg["reasoning_content"].is_string() || msg["reasoning"].is_string() { thought = true; }
@@ -317,6 +380,7 @@ pub async fn chat_with_thinking(
             let text = think.feed(&text);
             if !text.is_empty() { on_delta(&text); full.push_str(&text); }
         }
+        if let Some(line) = usage.line(&p.model) { eprintln!("{line}"); }
 
         match finish(full, thought || think.saw, cut) {
             Ok(out) => return Ok(out),

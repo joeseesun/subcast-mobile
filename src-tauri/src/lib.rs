@@ -22,6 +22,7 @@ mod transcript;
 mod translate;
 #[cfg(not(debug_assertions))]
 mod uiserver;
+mod vad;
 mod youtube;
 
 use model::*;
@@ -253,8 +254,8 @@ async fn fetch_with_fallback(
         }
     }
     if let Some(name) = title.map(str::trim).filter(|t| t.chars().count() >= 2) {
-        if let Ok(Ok(Some(recovered))) = tokio::time::timeout(std::time::Duration::from_secs(10), feeds::find_show_by_exact_title(name)).await {
-            if recovered != input.trim() && Some(recovered.as_str()) != html_url.map(str::trim) {
+        if let Ok(Ok(alts)) = tokio::time::timeout(std::time::Duration::from_secs(10), feeds::find_show_alternatives_by_exact_title(name)).await {
+            for recovered in alts.into_iter().filter(|u| u.trim() != input.trim() && Some(u.trim()) != html_url.map(str::trim)).take(3) {
                 if let Ok(Ok(fetched)) = tokio::time::timeout(std::time::Duration::from_secs(15), fetch_input(state, &recovered)).await {
                     return Ok(fetched);
                 }
@@ -1431,9 +1432,18 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
             let description = desc_parts.into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n");
             asr_context::Meta { title: ep.title.clone(), show: show_title, description, chapters: vec![] }
         } else { asr_context::Meta::default() };
-        let hotwords: Vec<String> = if use_notes { db::get_blob(&state.db.lock().unwrap(), &ep.id, "ctx").ok().flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|v| v["terms"].as_array().into_iter().flatten().filter_map(|t| t["src"].as_str().map(str::to_string)).collect()).unwrap_or_default() } else { vec![] };
+        let (hotwords, about) = if use_notes {
+            let conn = state.db.lock().unwrap();
+            let ep_ctx = db::get_blob(&conn, &ep.id, "ctx").ok().flatten();
+            let show_ctx = (ep.show_id != "single")
+                .then(|| db::get_blob(&conn, &ep.show_id, "show-ctx").ok().flatten())
+                .flatten();
+            let about = format!("{} {} {}", meta.title, meta.show, meta.description);
+            (asr_context::hotwords(ep_ctx.as_deref(), show_ctx.as_deref(), &about), about)
+        } else {
+            (vec![], String::new())
+        };
+        let _ = about;
         let lang_for = |text: &str| if language == "auto" { asr_context::script_of(&format!("{} {}", ep.title, text)) } else { language.as_str() };
         let fit = |text: String| if asr_context::fits_language(&text, lang_for(&text)) && (language != "auto" || asr_context::script_of(&ep.title) == asr_context::script_of(&text)) { text } else { String::new() };
         let ctx = asr::AsrContext {
@@ -1444,11 +1454,25 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
         };
         let app2 = app.clone();
         let id2 = episode_id.clone();
+        let app3 = app.clone();
+        let id3 = episode_id.clone();
         let out = if let Some(cfg) = &cloud {
             asr_emit(&app, &episode_id, "transcribe", 0.01, Some("正在解码音频".into()), None);
             let src = audio.clone();
             let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&src)).await.map_err(e)?.map_err(e)?;
-            let segments = cloud::transcribe(cfg, samples, &language, &ctx, cancel.clone(), move |p| asr_emit(&app2, &id2, "transcribe", p, Some("云端识别中".into()), None)).await.map_err(e)?;
+            let segments = cloud::transcribe_stream(
+                cfg,
+                samples,
+                &language,
+                &ctx,
+                cancel.clone(),
+                move |p| asr_emit(&app2, &id2, "transcribe", p, Some("云端识别中".into()), None),
+                move |segs| {
+                    for s in segs {
+                        asr_emit(&app3, &id3, "segment", 0.0, None, Some(s.clone()));
+                    }
+                },
+            ).await.map_err(e)?;
             let sample: String = segments.iter().take(5).map(|s| s.text.as_str()).collect();
             let lang = if language != "auto" { language.clone() } else if sample.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) { "zh".into() } else { "auto".into() };
             asr::WorkerResult { language: lang, segments }
@@ -1510,6 +1534,13 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
     result
 }
 
+#[tauri::command]
+fn save_transcript(state: State<'_, AppState>, episode_id: String, source: String, language: String, segments: Vec<Segment>) -> Res<Transcript> {
+    let t = Transcript { episode_id, source, language, segments };
+    db::save_transcript(&state.db.lock().unwrap(), &t).map_err(e)?;
+    Ok(t)
+}
+
 const DEFAULT_SHARE_TRANSCRIPTS: bool = !cfg!(feature = "store");
 
 /// A random id for this install; the server stores only a salted hash of it, for vote/report dedupe.
@@ -1517,7 +1548,15 @@ const DEFAULT_SHARE_TRANSCRIPTS: bool = !cfg!(feature = "store");
 /// bilingual subtitles at once. Only transcripts the shared library takes (speech recognition, ours or shared)
 /// and only with the "shareTranscripts" setting on. `engine`: llm | google. Returns the server's action.
 #[tauri::command]
-async fn share_translation(state: State<'_, AppState>, episode_id: String, engine: String, model: String, lang: Option<String>) -> Res<String> {
+async fn share_translation(
+    state: State<'_, AppState>,
+    episode_id: String,
+    engine: String,
+    model: String,
+    lang: Option<String>,
+    tier: Option<String>,
+    prompt_version: Option<u32>,
+) -> Res<String> {
     let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, lang.as_deref()));
     let (ep, t, items, made_by, share_on, install) = {
         let conn = state.db.lock().unwrap();
@@ -1549,7 +1588,7 @@ async fn share_translation(state: State<'_, AppState>, episode_id: String, engin
         source, model: asr_model, language: t.language.clone(), install,
         translation: Some((tr_lang, items)),
     };
-    shared::upload_with(&keys, meta, &t.segments, &engine, &model).await.map_err(e)
+    shared::upload_with_tier(&keys, meta, &t.segments, &engine, &model, tier.as_deref(), prompt_version).await.map_err(e)
 }
 
 /// A 导读 someone shared for this episode; kept as this episode's own (blob "summary") when found.
@@ -1588,6 +1627,92 @@ async fn share_guide(state: State<'_, AppState>, episode_id: String, text: Strin
     if !on || keys.is_empty() { return Ok("skipped".into()); }
     let upload_lang = shared::detect_zh_script(&text).map(str::to_string).unwrap_or(ui_lang);
     shared::upload_guide(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &upload_lang, &model, &text, install).await.map_err(e)
+}
+
+/// Someone's AI 精读 article for this episode; saved as local blob "article" when found.
+#[tauri::command]
+async fn shared_article(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<String>> {
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
+    let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
+    let Some(text) = shared::lookup_article(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        if let Some(actual) = shared::detect_zh_script(&text) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
+    let conn = state.db.lock().unwrap();
+    let _ = db::set_blob(&conn, &episode_id, "article", &text);
+    let _ = db::set_blob(&conn, &episode_id, "article-from", "shared");
+    let _ = db::set_blob(&conn, &episode_id, "article-lang", &ui_lang);
+    Ok(Some(text))
+}
+
+/// Shares an AI 精读 article made here, when 「匿名分享」 is on.
+#[tauri::command]
+async fn share_article(state: State<'_, AppState>, episode_id: String, text: String, model: String, lang: Option<String>) -> Res<String> {
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
+    let (ep, on, install) = {
+        let conn = state.db.lock().unwrap();
+        let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("节目不存在")?;
+        let on = db::get_setting(&conn, "app").ok().flatten().and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|s| s["shareTranscripts"].as_bool()).unwrap_or(DEFAULT_SHARE_TRANSCRIPTS);
+        let _ = db::set_blob(&conn, &episode_id, "article-from", "");
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() { return Ok("skipped".into()); }
+    let upload_lang = shared::detect_zh_script(&text).map(str::to_string).unwrap_or(ui_lang);
+    shared::upload_article(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &upload_lang, &model, &text, install).await.map_err(e)
+}
+
+/// Someone's AI chapters for this episode; saved as local blob "ai-chapters" when found.
+#[tauri::command]
+async fn shared_chapters(state: State<'_, AppState>, episode_id: String, lang: Option<String>) -> Res<Option<Vec<shared::SharedChapter>>> {
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
+    let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
+    let Some(chapters) = shared::lookup_chapters(&shared::keys(&ep), &ui_lang).await else { return Ok(None) };
+    if matches!(ui_lang.as_str(), "zh-CN" | "zh-TW") {
+        let joined = chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(" ");
+        if let Some(actual) = shared::detect_zh_script(&joined) {
+            if actual != ui_lang {
+                return Ok(None);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&chapters) {
+        let conn = state.db.lock().unwrap();
+        let _ = db::set_blob(&conn, &episode_id, "ai-chapters", &json);
+        let _ = db::set_blob(&conn, &episode_id, "chapters-from", "shared");
+    }
+    Ok(Some(chapters))
+}
+
+/// Shares AI-generated chapters made here, when 「匿名分享」 is on.
+#[tauri::command]
+async fn share_chapters(
+    state: State<'_, AppState>,
+    episode_id: String,
+    chapters: Vec<shared::SharedChapter>,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
+    if chapters.len() < 2 { return Ok("skipped".into()); }
+    let ui_lang = preferred_ui_lang(&state, lang.as_deref());
+    let (ep, on, install) = {
+        let conn = state.db.lock().unwrap();
+        let ep = db::get_episode(&conn, &episode_id).map_err(e)?.ok_or("节目不存在")?;
+        let on = db::get_setting(&conn, "app").ok().flatten().and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .and_then(|s| s["shareTranscripts"].as_bool()).unwrap_or(DEFAULT_SHARE_TRANSCRIPTS);
+        let _ = db::set_blob(&conn, &episode_id, "chapters-from", "");
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() { return Ok("skipped".into()); }
+    let joined = chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(" ");
+    let upload_lang = shared::detect_zh_script(&joined).map(str::to_string).unwrap_or(ui_lang);
+    shared::upload_chapters(&keys, &ep.title, ep.show_title.as_deref().unwrap_or(""), &upload_lang, &model, &chapters, install).await.map_err(e)
 }
 
 pub(crate) fn install_id(conn: &Connection) -> String {
@@ -1812,8 +1937,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             add_subscription, youtube_channel_feed, refresh_show, refresh_all, list_shows, mark_show_seen, list_episodes, recent_episodes, get_episode, remove_show,
-            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, search_library, library_stats, load_transcript, fetch_official_transcript, official_transcript_doc, transcribe, cancel_job,
-            get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, log_listen, listening_stats, export_opml, share_translation, ui_ready, refresh_config, youtube_stream, audio_stream, prepare_youtube, youtube_tracks, use_youtube_track, qiaomu_detail, preview_show, list_models, tts_speak, tts_synthesize, clear_tts_cache, cached_show, save_image,
+            set_progress, set_watched, mark_show_watched, search_podcasts, search_show, search_library, library_stats, load_transcript, fetch_official_transcript, official_transcript_doc, transcribe, save_transcript, cancel_job,
+            get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, shared_article, share_article, shared_chapters, share_chapters, log_listen, listening_stats, export_opml, share_translation, ui_ready, refresh_config, youtube_stream, audio_stream, prepare_youtube, youtube_tracks, use_youtube_track, qiaomu_detail, preview_show, list_models, tts_speak, tts_synthesize, clear_tts_cache, cached_show, save_image,
             download_episode, list_downloads, delete_download, clear_downloads, storage_info, clear_temp, full_notes,
             sync_status, sync_icloud_pick_folder, sync_icloud_clear_folder, sync_webdav_test, sync_run,
             sync_cloud_info, sync_cloud_create, sync_cloud_join, sync_cloud_leave,
@@ -2038,7 +2163,7 @@ mod unit_tests {
         db::upsert_episodes(&mut conn, &[ep_a.clone(), ep_b.clone()]).unwrap();
         db::save_transcript(&conn, &Transcript {
             episode_id: "e1".into(), source: "cloud".into(), language: "en".into(),
-            segments: vec![Segment { start: 95.0, end: 102.0, text: "Personal agent workflows need memory and tools".into() }],
+            segments: vec![Segment { start: 95.0, end: 102.0, text: "Personal agent workflows need memory and tools".into(), words: None, speaker: None }],
         }).unwrap();
         db::set_blob(&conn, "e2", "summary", "Agent monetization works best with outcomes pricing.").unwrap();
         db::set_blob(&conn, "e2", "ai-quotes", r#"[{"start":42,"zh":"按结果定价是 Agent 商业化的核心拐点。","orig":""}]"#).unwrap();

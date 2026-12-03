@@ -64,5 +64,6 @@ export function useReadingSettings() {
     root.setProperty("--read-size", `${s.readSize ?? READ_SIZE.base}px`);
     root.setProperty("--read-leading", String(READ_LEADING[s.readLeading ?? "normal"]));
     document.documentElement.dataset.readPaper = s.readPaper ?? "plain";
-  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.chatSize, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper]);
+    document.documentElement.dataset.readStamps = s.readStamps ?? "show";
+  }, [s.subtitleSize, s.subtitleScale, s.subtitleOrigScale, s.subtitleLift, s.subtitleFont, s.subtitleLook, s.chatSize, s.audioNextLine, s.readFont, s.readSize, s.readLeading, s.readPaper, s.readStamps]);
 }

@@ -45,7 +45,7 @@ export function ReadAlongControls({ owner, sentences }: { owner: string; sentenc
             {busy ? <Loader2 size={17} className="spin" /> : state === "ended" ? <RotateCcw size={16} /> : playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
           </button>
           <button className="ra-icon" aria-label={t("下一句")} disabled={index >= total - 1} onClick={() => seekReading(index + 1)}><SkipForward size={17} /></button>
-          {/* 句号计数（"3 / 120"）对读者没用，还挤掉按钮：只给读屏软件。 */}
+          {/* 句号计数（"3 / 120"）对读者没用，还挤掉按钮：只给读屏软件。 i18n-ignore */}
           <span className="ra-pos sr-only" aria-live="polite">{state === "ended" ? t("读完了") : busy && index === 0 ? t("正在准备…") : `${index + 1} / ${total}`}</span>
           <ReadAloudRateButton />
           {settingsButton}

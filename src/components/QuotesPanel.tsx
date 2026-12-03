@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Bookmark, BookmarkCheck, Copy, Image as ImageIcon, Loader2, MessageCircle, Play, Plus, Quote, RefreshCw, Square, Star, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Bookmark, BookmarkCheck, Check, Copy, Image as ImageIcon, Loader2, MessageCircle, Play, Plus, Quote, RefreshCw, Square, Star, Trash2 } from "lucide-react";
 import { type Episode } from "../lib/api";
 import { selectionFeedback } from "../lib/feedback";
 import { clock } from "../lib/format";
@@ -79,8 +79,19 @@ export function QuotesPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () 
   const [connected, setConnected] = useState<boolean | null>(null);
   const [hasOfficialDoc, setHasOfficialDoc] = useState(false);
   const [mode, setMode] = useState<QuoteViewMode>("both");
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [copiedNotes, setCopiedNotes] = useState(false);
+  const copiedAllTimer = useRef<number | null>(null);
+  const copiedNotesTimer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copiedAllTimer.current != null) window.clearTimeout(copiedAllTimer.current);
+    if (copiedNotesTimer.current != null) window.clearTimeout(copiedNotesTimer.current);
+  }, []);
 
   useEffect(() => {
+    setCopiedAll(false);
+    setCopiedNotes(false);
     void loadAiQuotes(ep.id);
     let active = true;
     setHasOfficialDoc(false);
@@ -125,6 +136,38 @@ export function QuotesPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () 
     }
   };
 
+  const copyAllQuotes = () => {
+    if (!quotes.length) return;
+    selectionFeedback();
+    const blocks = quotes.map((q) => {
+      const showZh = mode !== "orig" || !q.orig;
+      const showOrig = !!(q.orig && q.orig !== q.zh && mode !== "zh");
+      const first = `${showZh ? q.zh : q.orig!} [${clock(q.start)}]`;
+      return [first, showZh && showOrig ? q.orig : "", q.note ? `— ${q.note}` : ""].filter(Boolean).join("\n");
+    });
+    void navigator.clipboard.writeText(`# ${ep.title}\n\n${blocks.join("\n\n")}`).then(() => {
+      setCopiedAll(true);
+      if (copiedAllTimer.current != null) window.clearTimeout(copiedAllTimer.current);
+      copiedAllTimer.current = window.setTimeout(() => setCopiedAll(false), 1400);
+      useStore.getState().notify(t("已复制全部金句"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  };
+
+  const copyAllNotes = () => {
+    if (!epNotes.length) return;
+    selectionFeedback();
+    const blocks = epNotes.map((n) => {
+      const first = `${n.zh || n.orig} [${clock(n.time)}]`;
+      return [first, n.zh && n.orig && n.orig !== n.zh ? n.orig : "", n.summary ? `— ${n.summary}` : ""].filter(Boolean).join("\n");
+    });
+    void navigator.clipboard.writeText(`# ${ep.title}\n\n${blocks.join("\n\n")}`).then(() => {
+      setCopiedNotes(true);
+      if (copiedNotesTimer.current != null) window.clearTimeout(copiedNotesTimer.current);
+      copiedNotesTimer.current = window.setTimeout(() => setCopiedNotes(false), 1400);
+      useStore.getState().notify(t("已复制收藏金句"));
+    }).catch(() => useStore.getState().notify(t("复制失败，请重试")));
+  };
+
   const askQuote = (text: string) => {
     selectionFeedback();
     window.dispatchEvent(new CustomEvent("subcast-ask-selection", { detail: text }));
@@ -137,6 +180,10 @@ export function QuotesPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () 
         <div className="quotes-section-head">
           <BookmarkCheck size={14} aria-hidden />
           <span>{t("我收藏的（{n}）", { n: epNotes.length })}</span>
+          <span className="spacer" />
+          <button type="button" className="icon-btn sm" aria-label={t("复制收藏金句")} title={copiedNotes ? t("已复制") : t("复制收藏金句")} onClick={copyAllNotes}>
+            {copiedNotes ? <Check size={14} className="copy-check-svg" /> : <Copy size={14} />}
+          </button>
         </div>
         <div className="quotes-list">
           {epNotes.map((n: Note) => {
@@ -230,6 +277,9 @@ export function QuotesPanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: () 
           </button>
         ) : (
           <div className="quotes-head-acts">
+            <button type="button" className="icon-btn sm" aria-label={t("复制全部金句")} title={copiedAll ? t("已复制") : t("复制全部金句")} onClick={copyAllQuotes}>
+              {copiedAll ? <Check size={14} className="copy-check-svg" /> : <Copy size={14} />}
+            </button>
             <button type="button" className="btn ghost sm" onClick={() => void generateQuotesForEpisode(ep, { more: true })}>
               <Plus size={13} aria-hidden /> {t("再挖一批")}
             </button>

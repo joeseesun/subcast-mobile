@@ -6,7 +6,7 @@ import { GROUPS } from "../lib/settings";
 import { providerIcon } from "../lib/providerIcons";
 import { useStore } from "../store";
 import { t, tr } from "../lib/i18n";
-import { SettingGroup, SettingSelect } from "./SettingRows";
+import { SettingGroup, SettingSelect, SettingsSwitch } from "./SettingRows";
 
 function Mark({ id, name }: { id: string; name: string }) {
   const icon = providerIcon(id);
@@ -100,8 +100,17 @@ export function ModelSettings({ ProviderEditor, editing, setEditing }: {
         <SettingSelect label={t("字幕翻译")} value={google ? "google" : settings.translateProvider}
           options={[["google", t("谷歌翻译（免费）")], ...withCurrent(settings.translateProvider)]}
           onChange={(provider) => void saveSettings(provider === "google" ? { translateMode: "google" } : { translateMode: "auto", translateProvider: provider, modelChosen: true })} />
-        {!google && <SettingSelect label={t("翻译方式")} value={settings.translateQuality} options={[["fast", t("快速")], ["best", t("精翻")]]}
-          onChange={(translateQuality) => void saveSettings({ translateQuality })} />}
+        {!google && (
+          <>
+            <SettingSelect label={t("翻译方式")} value={settings.translateQuality} options={[["fast", t("快速")], ["best", t("精翻")]]}
+              onChange={(translateQuality) => void saveSettings({ translateQuality })} />
+            <SettingsSwitch
+              label={t("后台情景精修")}
+              value={settings.refine ?? settings.translateQuality === "best"}
+              onChange={(refine) => void saveSettings({ refine })}
+            />
+          </>
+        )}
       </>}
     </SettingGroup>
 

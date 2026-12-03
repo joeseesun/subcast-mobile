@@ -34,6 +34,7 @@ function ReadPrefsSheet({ onClose }: { onClose: () => void }) {
   const font = settings.readFont ?? "system";
   const leading = settings.readLeading ?? "normal";
   const paper = settings.readPaper ?? "plain";
+  const stamps = settings.readStamps ?? "show";
   return <MobileSheet title={t("阅读设置")} doneLabel={t("完成")} onClose={onClose} className="read-sheet">
     <div className="read-prefs">
       <div className="rp-row">
@@ -58,6 +59,13 @@ function ReadPrefsSheet({ onClose }: { onClose: () => void }) {
         <div className="rp-seg" role="radiogroup" aria-label={t("背景")}>
           <button role="radio" aria-checked={paper === "plain"} onClick={() => save({ readPaper: "plain" })}><span className="rp-swatch plain" aria-hidden />{t("默认")}</button>
           <button role="radio" aria-checked={paper === "paper"} onClick={() => save({ readPaper: "paper" })}><span className="rp-swatch paper" aria-hidden />{t("纸张")}</button>
+        </div>
+      </div>
+      <div className="rp-row">
+        <span className="rp-label">{t("文中时间戳")}</span>
+        <div className="rp-seg" role="radiogroup" aria-label={t("文中时间戳")}>
+          <button role="radio" aria-checked={stamps !== "hide"} onClick={() => save({ readStamps: "show" })}>{t("显示")}</button>
+          <button role="radio" aria-checked={stamps === "hide"} onClick={() => save({ readStamps: "hide" })}>{t("隐藏")}</button>
         </div>
       </div>
       <div className="rp-block">

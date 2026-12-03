@@ -109,11 +109,11 @@ export function TopBar() {
   const [adding, setAdding] = useState<string | null>(null);
   const { searching, results, error } = useSubscriptionSearch(q, 8);
   const link = looksLikeLink(q);
-  const subscribe = async (input: string) => {
+  const subscribe = async (input: string, title?: string) => {
     if (adding != null) return;
     setAdding(input);
     try {
-      const r = await api.addSubscription(input);
+      const r = await api.addSubscription(input, title ? { title } : undefined);
       setQ(""); setOpen(false);
       if (r.show) { await reloadShows(); scheduleAutoSync(); notify(t("已订阅「{name}」", { name: r.show.title })); go({ kind: "show", id: r.show.id }); }
       else if (r.episode) openEpisode(r.episode);
@@ -165,7 +165,7 @@ export function TopBar() {
               : results?.map((result) => <SubscriptionResult key={result.feedUrl} result={result} adding={adding}
                 subscribed={!!findSubscribedShow(result, shows)}
                 onOpen={() => openResult(result)}
-                onSubscribe={() => void subscribe(result.feedUrl)} />)}
+                onSubscribe={() => void subscribe(result.feedUrl, result.title)} />)}
           </div>
         )}
       </div>
@@ -272,11 +272,11 @@ export function AddDialog() {
       notify(t("未能读取剪贴板"));
     }
   };
-  const add = async (value: string) => {
+  const add = async (value: string, title?: string) => {
     if (adding != null) return;
     setError(null); setAdding(value); setBusy(true);
     try {
-      const r = await api.addSubscription(value);
+      const r = await api.addSubscription(value, title ? { title } : undefined);
       close();
       if (r.show) { await reloadShows(); scheduleAutoSync(); notify(t("已订阅「{name}」", { name: r.show.title })); go({ kind: "show", id: r.show.id }); }
       else if (r.episode) openEpisode(r.episode);
@@ -329,7 +329,7 @@ export function AddDialog() {
             ) : results?.map((result) => <SubscriptionResult key={result.feedUrl} result={result} adding={adding}
               subscribed={!!findSubscribedShow(result, shows)}
               onOpen={() => openResult(result)}
-              onSubscribe={() => void add(result.feedUrl)} />)}
+              onSubscribe={() => void add(result.feedUrl, result.title)} />)}
           </div>
         </form>
       )}

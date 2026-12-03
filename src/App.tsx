@@ -18,6 +18,7 @@ import { useReadingSettings } from "./lib/reading";
 import { useThemeSetting } from "./lib/theme";
 import { useRevealOnExpand } from "./lib/reveal";
 import { startJobListeners } from "./lib/jobs";
+import { startRefineWatcher } from "./lib/refineJob";
 import { useStore } from "./store";
 import { AddDialog, Toast, TopBar } from "./components/Chrome";
 import { MobileBack } from "./components/MobileBack";
@@ -76,6 +77,7 @@ export default function App() {
 
   useEffect(() => {
     startJobListeners();
+    startRefineWatcher();
     const stopNowPlaying = startNowPlaying();
     const stopPlayWhenReady = startPlayWhenReady();
     void startOffline();

@@ -3,11 +3,50 @@ import { loadAiChapters, parseChapters, type Chapter } from "./chapters";
 import { loadAiQuotes } from "./quotes";
 import { clock, date } from "./format";
 import { t } from "./i18n";
+import { useJobs } from "./jobs";
 import { useNotes } from "./notes";
 import { showName } from "./picks";
 import { episodePlatformLinks } from "./sourceLinks";
+import { useStore } from "../store";
 
-function htmlToMarkdown(html: string): string {
+function srtStamp(sec: number): string {
+  const ms = Math.max(0, Math.round(sec * 1000));
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  const s = Math.floor((ms % 60_000) / 1000);
+  const f = ms % 1000;
+  const p = (n: number, w = 2) => String(n).padStart(w, "0");
+  return `${p(h)}:${p(m)}:${p(s)},${p(f, 3)}`;
+}
+
+export function exportSubtitleContent(ep: Episode, format: "srt" | "txt" | "md"): { text: string; name: string } | null {
+  const tr = useJobs.getState().transcripts[ep.id];
+  if (!tr?.segments.length) return null;
+  const items = useJobs.getState().translations[ep.id]?.items;
+  const { subtitleMode, subtitleOrder } = useStore.getState().settings;
+  const origFirst = subtitleOrder === "orig-first";
+  const linesFor = (orig: string, zh?: string | null) => {
+    const z = zh?.trim() || "";
+    if (subtitleMode === "original") return [orig];
+    if (subtitleMode === "translation") return z ? [z] : [orig];
+    if (!z) return [orig];
+    return origFirst ? [orig, z] : [z, orig];
+  };
+  let text = "";
+  if (format === "srt") {
+    text = tr.segments.map((seg, i) => `${i + 1}\n${srtStamp(seg.start)} --> ${srtStamp(seg.end)}\n${linesFor(seg.text, items?.[i]).join("\n")}\n`).join("\n");
+  } else if (format === "txt") {
+    text = tr.segments.map((seg, i) => `[${clock(seg.start)}] ${linesFor(seg.text, items?.[i]).join("\n")}`).join("\n\n");
+  } else {
+    const show = ep.showTitle && ep.showId !== "single" ? `\n> ${showName(ep.showTitle)}\n` : "";
+    const body = tr.segments.map((seg, i) => `- **${clock(seg.start)}** ${linesFor(seg.text, items?.[i]).join("  \n  ")}`).join("\n");
+    text = `# ${ep.title}\n${show}\n${body}\n`;
+  }
+  const safe = ep.title.replace(/[/\\:*?"<>|]/g, "_").trim().slice(0, 48) || "subtitles";
+  return { text, name: `${safe}.${format}` };
+}
+
+export function htmlToMarkdown(html: string): string {
   try {
     const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
     const lines: string[] = [];

@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, ExternalLink } from "lucide-react";
 import { SkeletonArticle } from "./Skeleton";
+import { ArticleMoreMenu } from "./ArticleMoreMenu";
 import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
 import { ReadPrefsButton } from "./ReadPrefs";
-import { ExportArticlePDF } from "./ExportArticlePDF";
+import { htmlToMarkdown } from "../lib/exportMd";
+import { cleanArticleHtmlForPrint, savePdfDocument } from "../lib/exportPdf";
+import { date, duration } from "../lib/format";
+import { showName } from "../lib/picks";
+import { shareText } from "../lib/share";
 import { markSentences } from "../lib/sentences";
 import { useReadAlong } from "../lib/readAlong";
 import { selectionFeedback } from "../lib/feedback";
@@ -57,6 +61,7 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
   useEffect(() => { if (html === null) onMissing?.(); }, [html]);
   // Each sentence marked, so 朗读 can highlight it and a tap can read from it.
   const sanitized = useMemo(() => html ? sanitize(html) : "", [html]);
+  const copyMd = useMemo(() => (sanitized ? htmlToMarkdown(sanitized) : ""), [sanitized]);
   const marked = useMemo(() => sanitized ? markSentences(sanitized) : { html: "", sentences: [] }, [sanitized]);
   const owner = `deep:${ep.id}`;
   const article = useRef<HTMLElement>(null);
@@ -65,15 +70,28 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
   if (html === undefined) return <SkeletonArticle />;
   if (!html) return <>{children}</>;
   const platformUrl = episodePlatformLinks(ep)[0]?.url ?? ep.link;
+  const showLabel = ep.showTitle && ep.showId !== "single" ? showName(ep.showTitle) : "";
+  const sourceUrl = ep.videoId ? `https://www.youtube.com/watch?v=${ep.videoId}` : (ep.link || "");
   return (
     <div className="deep-read">
       <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
-        <span className="deep-badge" title={t("AI 基于完整访谈改写的中文长文，不是逐字翻译")}><BookOpen size={13} /><span className="deep-badge-text">{t("乔木精读")}</span></span>
-        <span className="spacer" />
         <ReadAlongControls owner={owner} sentences={marked.sentences} />
+        <span className="spacer" />
         <ReadPrefsButton />
-        <ExportArticlePDF title={`${ep.title} · ${t("精读")}`} content={() => sanitized} compact />
-        {platformUrl && <button className="icon-btn" title={t("在原平台查看")} onClick={() => openUrl(platformUrl)}><ExternalLink size={14} /></button>}
+        <ArticleMoreMenu
+          title={t("乔木精读")}
+          copy={copyMd ? { text: copyMd, ep } : undefined}
+          onExportPdf={async () => {
+            await savePdfDocument({
+              title: ep.title,
+              meta: [showLabel, t("乔木精读"), ep.published ? date(ep.published) : "", ep.duration ? duration(ep.duration) : ""].filter(Boolean),
+              sourceUrl,
+              bodyHtml: cleanArticleHtmlForPrint(sanitized),
+            });
+          }}
+          onExportMd={copyMd ? () => shareText(copyMd, `${ep.title.slice(0, 40)}-${t("精读")}.md`) : undefined}
+          externalUrl={platformUrl}
+        />
       </div>
       <article
         ref={article}

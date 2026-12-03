@@ -6,12 +6,16 @@
 //! Each recogniser reads it differently: Qwen3-ASR (CrispASR `--context`) and Doubao (`corpus.context`) take a
 //! longer background; Whisper-style prompts are only weighed at their end, so they get a short one with the title
 //! last. Background in another script than the speech pulls it the wrong way, so it is dropped then.
+//! Hotwords come from the episode glossary (blob "ctx"), the show glossary (blob "show-ctx") and the built-in AI
+//! vocabulary (`ai_lexicon.json`), see `hotwords`.
 use once_cell::sync::Lazy;
 use regex::Regex;
 
 pub const BUDGET_QWEN: usize = 1200;
 pub const BUDGET_DOUBAO: usize = 700;
 pub const BUDGET_PROMPT: usize = 160;
+/// CrispASR `--hotwords` is one comma-separated list; asr.rs passes at most this many.
+pub const HOTWORD_CAP: usize = 60;
 
 #[derive(Default, Clone, Debug)]
 pub struct Meta {
@@ -31,6 +35,32 @@ static BOILERPLATE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)关注|订阅|�
 static BULLET: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[\s\-–—•·*▪■●◆▶►>]+").unwrap());
 static SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
 static WORDY: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\w一-鿿]").unwrap());
+
+/// The built-in AI vocabulary (`ai_lexicon.json`, shared with src/lib/proofread.ts): (right spelling, core).
+static LEXICON: Lazy<Vec<(String, bool)>> = Lazy::new(|| {
+    let v: serde_json::Value = serde_json::from_str(include_str!("ai_lexicon.json")).unwrap_or_default();
+    v["terms"].as_array().into_iter().flatten()
+        .filter_map(|x| Some((x["t"].as_str()?.trim().to_string(), x["core"].as_bool().unwrap_or(false))))
+        .filter(|(t, _)| !t.is_empty())
+        .collect()
+});
+/// Words that mark an episode as being about AI: then the core vocabulary joins its hotwords.
+static AI_TOPIC: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bA\.?I\b|\bAGI\b|\bLLMs?\b|\bGPT|\bagents?\b|人工智能|大模型|智能体|机器学习|OpenAI|Anthropic|Claude|DeepSeek|Gemini|ChatGPT").unwrap());
+
+/// Whether `hay` (lowercase) names `term` (lowercase). Latin terms must stand as whole words ("AI" is not in "said").
+fn names(hay: &str, term: &str) -> bool {
+    let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    hay.match_indices(term).any(|(i, _)| !latin(hay[..i].chars().next_back()) && !latin(hay[i + term.len()..].chars().next()))
+}
+
+/// Lexicon hotwords for an episode whose title, show and notes are `about`: the terms they name, then, when the
+/// episode is about AI, the core terms.
+pub fn lexicon_hotwords(about: &str) -> Vec<String> {
+    let hay = about.to_lowercase();
+    let named = LEXICON.iter().filter(|(t, _)| names(&hay, &t.to_lowercase())).map(|(t, _)| t.clone());
+    let core: Vec<String> = if AI_TOPIC.is_match(about) { LEXICON.iter().filter(|(_, c)| *c).map(|(t, _)| t.clone()).collect() } else { vec![] };
+    named.chain(core).collect()
+}
 
 fn unescape(s: &str) -> String {
     s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'")
@@ -107,6 +137,27 @@ pub fn doubao(m: &Meta, hotwords: &[String]) -> String {
     v.to_string()
 }
 
+/// Hotwords from the episode glossary (blob "ctx") and the show glossary (blob "show-ctx", written by the front
+/// end's showGlossary.ts): episode terms first (user terms lead there), then episode speakers, then show terms and
+/// speakers, which help most before an episode has a ctx of its own; the built-in AI vocabulary fills what is left
+/// (`lexicon_hotwords` of `about`, the episode's title, show and notes). Source forms only; a word with a comma
+/// would split the CrispASR list, so it is dropped. Case-insensitive duplicates go; at most HOTWORD_CAP words.
+pub fn hotwords(episode_ctx: Option<&str>, show_ctx: Option<&str>, about: &str) -> Vec<String> {
+    let parse = |s: Option<&str>| s.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).unwrap_or_default();
+    let (ep, show) = (parse(episode_ctx), parse(show_ctx));
+    let field = |v: &serde_json::Value, list: &str, key: &str| -> Vec<String> {
+        v[list].as_array().into_iter().flatten().filter_map(|x| x[key].as_str().map(|s| s.trim().to_string())).collect()
+    };
+    let mut seen = std::collections::HashSet::new();
+    [field(&ep, "terms", "src"), field(&ep, "speakers", "name"), field(&show, "terms", "src"), field(&show, "speakers", "name"), lexicon_hotwords(about)]
+        .into_iter()
+        .flatten()
+        .filter(|w| w.chars().count() >= 2 && !w.contains(',') && !w.contains('，'))
+        .filter(|w| seen.insert(w.to_lowercase()))
+        .take(HOTWORD_CAP)
+        .collect()
+}
+
 /// Whether background text suits the spoken language: a Chinese prompt on English audio pulls it the wrong way.
 pub fn fits_language(text: &str, language: &str) -> bool {
     let total = text.chars().count();
@@ -181,6 +232,30 @@ mod tests {
         assert_eq!(v["context_type"], "dialog_ctx");
         assert_eq!(v["hotwords"].as_array().unwrap().len(), 2);
     }
+    #[test]
+    fn hotwords_merge_episode_and_show_glossaries() {
+        let ep = r#"{"terms":[{"src":"Claude Code","zh":"Claude Code","user":true},{"src":"a, b","zh":"x"}],"speakers":[{"name":"Dario Amodei"}]}"#;
+        let show = r#"{"v":1,"terms":[{"src":"claude code","zh":"Claude Code","n":3},{"src":"TSMC","zh":"台积电","n":2}],"speakers":[{"name":"Lex Fridman","n":5}]}"#;
+        assert_eq!(hotwords(Some(ep), Some(show), ""), ["Claude Code", "Dario Amodei", "TSMC", "Lex Fridman"]);
+        assert_eq!(hotwords(None, Some(show), ""), ["claude code", "TSMC", "Lex Fridman"]);
+        assert!(hotwords(Some("not json"), None, "").is_empty());
+        let many = format!(r#"{{"terms":[{}]}}"#, (0..90).map(|i| format!(r#"{{"src":"term{i}"}}"#)).collect::<Vec<_>>().join(","));
+        assert_eq!(hotwords(None, Some(&many), "").len(), HOTWORD_CAP);
+    }
+    #[test]
+    fn lexicon_fills_ai_episodes_only() {
+        // Named terms come first, whole words only ("said" holds no "AI").
+        let named = lexicon_hotwords("A cooking show: she said Cursor was her favourite editor.");
+        assert_eq!(named, ["Cursor"]);
+        // An AI episode also gets the core terms; the glossary still leads and the cap holds.
+        let ai = hotwords(Some(r#"{"terms":[{"src":"Next Token"}]}"#), None, "年终总结：AI 奇点已过？与归藏聊 Agent 和 Claude Code");
+        assert_eq!(ai[0], "Next Token");
+        for w in ["归藏", "Claude Code", "Anthropic", "DeepSeek"] { assert!(ai.iter().any(|x| x == w), "{w} missing"); }
+        assert!(ai.len() <= HOTWORD_CAP);
+        assert_eq!(ai.iter().filter(|x| x.as_str() == "Claude Code").count(), 1);
+        assert!(lexicon_hotwords("A history of the Roman empire").is_empty());
+    }
+
     #[test]
     fn language_and_echo() {
         assert!(!fits_language("本期嘉宾：曾鸣，湖畔大学教育长", "en"));

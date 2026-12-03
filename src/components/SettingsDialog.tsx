@@ -2,7 +2,8 @@ import { ask } from "../lib/confirm";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { BookOpen, Check, ChevronLeft, ChevronRight, ChevronDown, Cloud, ExternalLink, Github, Loader2, MessageCircle, RefreshCw, Trash2, Captions, HardDrive, Info, PlayCircle, Mic, Volume2, SlidersHorizontal, Sparkles, Share } from "lucide-react";
+import { Activity, BookOpen, Check, ChevronLeft, ChevronRight, ChevronDown, Cloud, ExternalLink, Github, Loader2, MessageCircle, RefreshCw, Trash2, Captions, HardDrive, Info, PlayCircle, Mic, Volume2, SlidersHorizontal, Sparkles, Share } from "lucide-react";
+import { playbackReport } from "../lib/playbackLog";
 import { getVersion } from "@tauri-apps/api/app";
 import { DEFAULT_SYNC, ASR_SERVICES } from "../lib/settings";
 import { stopSpeaking } from "../lib/tts";
@@ -25,6 +26,7 @@ import { SettingGroup, SettingSelect, SettingsSwitch, SettingText, NO_AUTO, KeyF
 import type { Settings, ThemeSetting } from "../lib/settings";
 
 import { ReadAloudSettings } from "./ReadAloud";
+import { DesktopAppCard } from "./DesktopAppCard";
 import { SyncSettings } from "./SyncSettings";
 import { MIMO_PLAN_ID } from "../lib/mimo";
 import { UpdateGroup } from "./AppUpdate";
@@ -362,10 +364,21 @@ function About() {
         <p>{t("版本 {version}", { version })}</p>
       </div>
       <UpdateGroup />
+      <SettingGroup title={t("电脑版")}>
+        <DesktopAppCard />
+      </SettingGroup>
       <SettingGroup>
         <button className="ios-setting-action" onClick={() => void openUrl(`${REPO}/issues/new`)}><MessageCircle size={20} />{t("反馈问题")}<ExternalLink size={16} /></button>
         <button className="ios-setting-action" onClick={() => void openUrl(`${REPO}#readme`)}><BookOpen size={20} />{t("使用说明")}<ExternalLink size={16} /></button>
         <button className="ios-setting-action" onClick={() => void openUrl(REPO)}><Github size={20} />{t("源代码")}<ExternalLink size={16} /></button>
+        <button className="ios-setting-action" onClick={async () => {
+          const { text, count } = playbackReport();
+          if (!count) { useStore.getState().notify(t("还没有播放记录")); return; }
+          try {
+            await navigator.clipboard.writeText(text);
+            useStore.getState().notify(t("已复制播放诊断日志"));
+          } catch { useStore.getState().notify(t("复制失败")); }
+        }}><Activity size={20} />{t("复制播放诊断日志")}</button>
       </SettingGroup>
       <SettingGroup>
         <button className="ios-setting-action" onClick={() => void openUrl("https://qiaomu.ai")}>qiaomu.ai<ExternalLink size={16} /></button>
