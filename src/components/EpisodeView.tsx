@@ -860,7 +860,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
           <div className="m-start-row"><button className="btn primary m-play" onClick={startPlayback}><BrandGlyph name="play" size={22} /> {t("播放这一集")}</button>{queueControl}</div>
         )}
         <LineActions />
-        <SubtitleTuneHost />
+        <SubtitleTuneHost ep={ep} />
         {collapsible && isCurrent && !showingRecovery && <button className="reader-toggle" aria-label={compact ? t("展开播放器") : t("收起播放器")} aria-expanded={!compact} onClick={() => setExpanded(!expanded)}><ChevronDown size={20} className={compact ? "" : "flip"} /></button>}
         {compact && isCurrent && <ReaderProgress />}
       </section>

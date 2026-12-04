@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./jobs 的 useJobs（transcript、译文、ASR 状态）与 ./liveTranslate 的 useLive（转写中的行）
- * [OUTPUT]: 导出 CueTrack 类型、cueTrackOf（非 React 读取）、useCueTrack（React hook）、recognizing
+ * [OUTPUT]: 导出 CueTrack 类型、cueTrackOf（非 React 读取）、useCueTrack（React hook）、recognizing、activeIndex（播放头所在行）
  * [POS]: lib 里「屏幕上该放哪些行」的唯一答案。有 transcript 时是它与 items[]；转写中是 useLive 的行。
  *        EpisodeView 的字幕覆盖层、音频字幕与 machinePlaceholder.ts 都从这里取行，转写中与转写后同一套显示代码。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -50,4 +50,14 @@ export function useCueTrack(epId: string): CueTrack | null {
 /** 播放已经追上识别：此刻还没有字，显示「识别中」而不是空白。 */
 export function recognizing(track: CueTrack | null, time: number): boolean {
   return !!track?.live && time >= track.heard - 0.05;
+}
+
+/** 播放头所在的行：start ≤ time 的最后一行（提前 0.15 s），没有时为 -1。 */
+export function activeIndex(segments: Segment[], time: number): number {
+  let lo = 0, hi = segments.length - 1, found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].start <= time + 0.15) { found = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return found;
 }

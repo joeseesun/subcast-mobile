@@ -697,6 +697,12 @@ button { touch-action: manipulation; }
   font: inherit;
   font-size: 12px;
 }
+/* Live preview, pinned above the scrolling controls: the list's own .lines/.line markup, so size and font
+   change here exactly as they do in the list the sheet covers. Each language keeps two lines at most. */
+.sub-tune-preview.lines { flex: none; overflow: hidden; padding: 10px 16px 6px; }
+.sub-tune-preview .line { padding: 10px 12px; border-radius: 12px; cursor: default; }
+.sub-tune-preview .line-text p { margin: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.sub-tune-preview .line-text p, .sub-tune-preview .line-text p * { transition: font-size .12s ease; }
 .sub-tune-body {
   flex: 1;
   min-height: 0;

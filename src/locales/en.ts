@@ -570,6 +570,8 @@ const dict: Record<string, string> = {
   "模型或地址不存在：{msg}": "The model or URL doesn't exist: {msg}",
   "请求太频繁或额度不足：{msg}": "Too many requests or not enough quota: {msg}",
   "账户余额不足，请到模型服务商充值：{msg}": "Not enough balance — top up with your model provider: {msg}",
+  "示例字幕：这里会显示正在播放的那一句。": "Sample subtitle: the line being played shows here.",
+  "示例段落：这里会用你选的字体、字号和行距显示精读正文。": "Sample paragraph: the article text shows here in the typeface, size and spacing you pick.",
   "模型服务出错（{status}）：{msg}": "Model service error ({status}): {msg}",
   "请先在设置里填写 API Key": "Enter an API Key in Settings first",
   "连不上模型服务：{e}": "Can't reach the model service: {e}",

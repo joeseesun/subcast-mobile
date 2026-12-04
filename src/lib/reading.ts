@@ -17,8 +17,14 @@ export const subScale = (s: Pick<Settings, "subtitleSize" | "subtitleScale">) =>
 export const origScale = (s: Pick<Settings, "subtitleSize" | "subtitleScale" | "subtitleOrigScale">) => clampScale(s.subtitleOrigScale ?? subScale(s));
 export const subLift = (s: Pick<Settings, "subtitleLift">) => clampLift(s.subtitleLift ?? 0);
 
+/** The two sizes are independent: the first time 中文字号 moves, 原文字号 is pinned where it stands, so it no
+ *  longer follows (an unset 原文字号 means "same as 中文" only for settings saved before the split). */
 export function setSubScale(value: number) {
-  void useStore.getState().saveSettings({ subtitleScale: clampScale(value) });
+  const s = useStore.getState().settings;
+  void useStore.getState().saveSettings({
+    subtitleScale: clampScale(value),
+    ...(s.subtitleOrigScale === undefined ? { subtitleOrigScale: origScale(s) } : {}),
+  });
 }
 export function setOrigScale(value: number) {
   void useStore.getState().saveSettings({ subtitleOrigScale: clampScale(value) });

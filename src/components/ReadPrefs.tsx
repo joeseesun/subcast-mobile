@@ -1,8 +1,12 @@
-// 阅读设置 for 精读 articles, one tap from the article: typeface, size, line spacing and paper, applied live
-// (the article stays visible above the sheet).
-import { useState } from "react";
+/**
+ * [INPUT]: depends on the store (settings), reading.ts READ_SIZE, poster.ts fonts, MobileSheet
+ * [OUTPUT]: exports ReadPrefsButton (the Aa button and its 阅读设置 sheet) for 乔木精读 (DeepRead) and AI 精读 (AiPanels)
+ * [POS]: 精读 typeface, size, line spacing, paper. The sheet covers the article, so its top holds a live preview:
+ *        the article's first paragraph, read from the page when the sheet opens, drawn with the same CSS variables.
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
+import { useState, type MouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Minus, Plus } from "lucide-react";
 import { useStore } from "../store";
 import { t, tk } from "../lib/i18n";
 import { POSTER_FONTS } from "../lib/poster";
@@ -19,15 +23,23 @@ const FONTS: { id: NonNullable<Settings["readFont"]>; name: string; family: stri
   ...POSTER_FONTS.map((f) => ({ id: f.id as NonNullable<Settings["readFont"]>, name: f.name, family: f.family })),
 ];
 
+/** The article's first real paragraph (not a heading or a timestamp line), long enough to show wrapping. */
+function sampleFrom(button: HTMLElement): string {
+  const body = button.closest(".deep-read")?.querySelector(".deep-body");
+  const ps = body ? Array.from(body.querySelectorAll("p")).map((p) => p.textContent?.trim() ?? "") : [];
+  return ps.find((x) => x.length >= 40) ?? ps.find(Boolean) ?? t("示例段落：这里会用你选的字体、字号和行距显示精读正文。");
+}
+
 export function ReadPrefsButton() {
-  const [open, setOpen] = useState(false);
+  const [sample, setSample] = useState<string | null>(null);
+  const open = (e: MouseEvent<HTMLButtonElement>) => setSample(sampleFrom(e.currentTarget));
   return <>
-    <button className="aa-btn" aria-label={t("阅读设置")} aria-haspopup="dialog" onClick={() => setOpen(true)}><span aria-hidden>Aa</span></button>
-    {open && <ReadPrefsSheet onClose={() => setOpen(false)} />}
+    <button className="aa-btn" aria-label={t("阅读设置")} aria-haspopup="dialog" onClick={open}><span aria-hidden>Aa</span></button>
+    {sample != null && <ReadPrefsSheet sample={sample} onClose={() => setSample(null)} />}
   </>;
 }
 
-function ReadPrefsSheet({ onClose }: { onClose: () => void }) {
+function ReadPrefsSheet({ sample, onClose }: { sample: string; onClose: () => void }) {
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
   const save = (p: Partial<Settings>) => { selectionFeedback(); void saveSettings(p); };
   const size = settings.readSize ?? READ_SIZE.base;
@@ -37,13 +49,16 @@ function ReadPrefsSheet({ onClose }: { onClose: () => void }) {
   const stamps = settings.readStamps ?? "show";
   return <MobileSheet title={t("阅读设置")} doneLabel={t("完成")} onClose={onClose} className="read-sheet">
     <div className="read-prefs">
+      <p className="rp-preview" aria-hidden>{sample}</p>
       <div className="rp-row">
         <span className="rp-label">{t("字号")}</span>
-        <div className="rp-size">
-          <button aria-label={t("缩小字号")} disabled={size <= READ_SIZE.min} onClick={() => save({ readSize: size - 1 })}><Minus size={18} /><span className="rp-a small" aria-hidden>A</span></button>
+        <label className="rp-slider">
+          <span className="rp-a small" aria-hidden>A</span>
+          <input type="range" min={READ_SIZE.min} max={READ_SIZE.max} step={1} value={size} aria-label={t("字号")}
+            onChange={(e) => { const v = Number(e.target.value); if (v !== size) save({ readSize: v }); }} />
+          <span className="rp-a big" aria-hidden>A</span>
           <output aria-live="polite">{size}</output>
-          <button aria-label={t("放大字号")} disabled={size >= READ_SIZE.max} onClick={() => save({ readSize: size + 1 })}><span className="rp-a big" aria-hidden>A</span><Plus size={18} /></button>
-        </div>
+        </label>
       </div>
       <div className="rp-row">
         <span className="rp-label">{t("行距")}</span>
