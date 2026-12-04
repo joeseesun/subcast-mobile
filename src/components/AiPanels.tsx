@@ -24,7 +24,7 @@ import { Markdown } from "./Markdown";
 import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
 import { ReadAloud } from "./ReadAloud";
 import { ArticleMoreMenu } from "./ArticleMoreMenu";
-import { ReadPrefsButton } from "./ReadPrefs";
+import { ChatPrefsButton, ReadPrefsButton, StampsToggle } from "./ReadPrefs";
 import { AnswerActions, HistoryMenu, QuestionActions, exportChat, type ArchivedChat } from "./ChatActions";
 import { AiConnectCard, NeedTranscriptCard } from "./AiEmptyGuide";
 import { PageArt } from "./Illustrations";
@@ -346,6 +346,7 @@ export function ChatPanel({ ep, onSubtitles, input, setInput }: { ep: Episode; o
             <div className="chat-capsule-bar">
               <div className="chat-capsule-tools">
                 <ModelPicker disabled={connected === false} />
+                <ChatPrefsButton />
                 <button type="button" className="capsule-icon-btn" aria-label={t("快捷提问")} disabled={blocked || streaming != null} onClick={() => setPromptSheet(true)}><Zap size={16} /></button>
                 {messages.length > 0 && streaming == null && (
                   <button type="button" className="capsule-icon-btn" aria-label={t("复制当前对话")} title={copiedChat ? t("已复制") : t("复制当前对话")} onClick={copyChat}>
@@ -673,6 +674,7 @@ export function ArticlePanel({ ep, onSubtitles }: { ep: Episode; onSubtitles: ()
         <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
           <ReadAlongControls owner={owner} sentences={marked.sentences} />
           <span className="spacer" />
+          <StampsToggle />
           <ReadPrefsButton />
           <ArticleMoreMenu
             title={t("AI 精读")}

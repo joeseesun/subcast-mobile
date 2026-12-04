@@ -56,13 +56,18 @@ export interface Settings {
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
   videoCaptions?: boolean;
+  /** Legacy two-step Q&A size; read only as the fallback for chatTextSize ("l" → 18 px). */
   chatSize?: "m" | "l";
+  /** AI 问答 text, independent of 精读: typeface (same ids as readFont), size in px, inline timestamps. */
+  chatFont?: "system" | "serif" | "kai" | "song" | "sans";
+  chatTextSize?: number;
+  chatStamps?: "show" | "hide";
   /** 精读 reading: typeface (a poster font id, or "system" for the system sans), size in px, line spacing, paper. */
   readFont?: "system" | "sys" | "serif" | "kai" | "song" | "sans";
   readSize?: number;
   readLeading?: "tight" | "normal" | "loose";
   readPaper?: "plain" | "paper";
-  /** Show or hide inline prose timestamps in DeepRead, Guide, and AI Q&A. */
+  /** Show or hide inline prose timestamps in 精读 (乔木精读, AI 精读) and 导读. AI 问答 has chatStamps. */
   readStamps?: "show" | "hide";
   audioCaptions?: boolean;
   audioNextLine?: boolean;
