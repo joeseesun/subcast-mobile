@@ -186,8 +186,8 @@
 
 /* 问答: the assistant answers on warm paper, the question in a soft accent bubble */
 .m-episode .msg.assistant { padding: 14px 16px; border-radius: 6px 20px 20px 20px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
-.m-episode .msg.assistant .markdown { font-size: 15.5px; }
-.m-episode .msg.user { padding: 10px 15px; border-radius: 20px 20px 6px 20px; background: var(--accent-soft); color: var(--text); font-size: 15.5px; }
+.m-episode .msg.assistant .markdown { font-size: var(--chat-size, 16px); }
+.m-episode .msg.user { padding: 10px 15px; border-radius: 20px 20px 6px 20px; background: var(--accent-soft); color: var(--text); font-size: var(--chat-size, 16px); }
 .m-episode .chat-intro .lead { font-family: var(--display); font-size: 22px; font-weight: 700; }
 .m-episode .prompt-row { border-radius: 14px; }
 .m-episode .chat-intro .intro-head .lead, .m-episode .chat-intro p.lead { font-family: var(--display); font-size: 23px; font-weight: 700; letter-spacing: .01em; }
@@ -248,8 +248,27 @@
 :root[data-theme="dark"][data-read-paper="paper"] .m-episode :is(.deep-body, .ai-article .markdown) { color: #e6dccb; }
 :root[data-theme="dark"][data-read-paper="paper"] .m-episode .deep-head.ra-on { background: color-mix(in srgb, #1f1b16 90%, transparent); }
 
+/* 阅读设置 preview: a real paragraph of this article in the reader's typeface, size, spacing and paper. */
+.rp-preview { margin: 0; padding: 12px 14px; border-radius: 14px; background: var(--soft); color: var(--text); font-family: var(--read-font); font-size: var(--read-size, 17px); line-height: var(--read-leading, 1.95); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; transition: font-size .12s ease, line-height .12s ease, background-color .2s ease; }
+@media (prefers-color-scheme: light) { :root[data-read-paper="paper"] .rp-preview { background: #f5eddc; color: #3b2f24; } }
+@media (prefers-color-scheme: dark) { :root[data-read-paper="paper"] .rp-preview { background: #1f1b16; color: #e6dccb; } }
+:root[data-theme="light"][data-read-paper="paper"] .rp-preview { background: #f5eddc; color: #3b2f24; }
+:root[data-theme="dark"][data-read-paper="paper"] .rp-preview { background: #1f1b16; color: #e6dccb; }
+.rp-preview.chat { font-family: var(--chat-font, inherit); font-size: var(--chat-size, 16px); line-height: 1.78; }
+.rp-preview :is(.stamp, .stamp-range, .ts) { pointer-events: none; }
+:root[data-read-stamps="hide"] .rp-preview.read :is(.ts, .stamp, .stamp-range),
+:root[data-chat-stamps="hide"] .rp-preview.chat :is(.stamp, .stamp-range) { display: none; }
+.rp-slider { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--text-2); }
+.rp-slider input[type="range"] { flex: 1; min-width: 0; margin: 0; height: 28px; accent-color: var(--accent); }
+.rp-slider output { min-width: 26px; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
+
 .aa-btn { flex: none; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); font: 650 17px/1 var(--display); letter-spacing: -.02em; }
 .deep-head.ra-on .aa-btn { display: none; }
+/* 精读 timestamps, one tap: accent tint when shown, muted when hidden. */
+.stamps-btn { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); transition: background-color .15s ease, color .15s ease; }
+.stamps-btn.on { background: var(--accent-soft); color: var(--accent-text); }
+.deep-head.ra-on .stamps-btn { display: none; }
+.aa-text { font: 650 14px/1 var(--display); letter-spacing: -.02em; }
 .article-head { display: flex; align-items: center; justify-content: space-between; }
 
 .read-prefs { display: flex; flex-direction: column; gap: 18px; padding: 8px 2px 6px; }

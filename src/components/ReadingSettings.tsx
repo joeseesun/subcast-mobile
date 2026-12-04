@@ -79,8 +79,9 @@ export function ReadingSettings() {
         )}
       </SettingGroup>
       <SettingGroup title={t("AI 问答与导读")}>
-        <SettingSelect label={t("字号")} value={settings.chatSize ?? "m"} options={[["m", t("标准")], ["l", t("大")]]} onChange={(chatSize) => save({ chatSize })} />
-        <SettingsSwitch label={t("显示正文中的时间戳")} value={(settings.readStamps ?? "show") !== "hide"} onChange={(v) => save({ readStamps: v ? "show" : "hide" })} />
+        <SettingsSwitch label={t("精读与导读显示时间戳")} value={(settings.readStamps ?? "show") !== "hide"} onChange={(v) => save({ readStamps: v ? "show" : "hide" })} />
+        <SettingsSwitch label={t("问答显示时间戳")} value={(settings.chatStamps ?? "show") !== "hide"} onChange={(v) => save({ chatStamps: v ? "show" : "hide" })} />
+        <p className="muted small">{t("问答的字体和字号在问答输入框的 Aa 里调，精读的在文章顶部的 Aa 里调。")}</p>
       </SettingGroup>
       <SettingGroup title={t("播放增强")}>
         <SettingsSwitch label={t("人声清晰增强")} value={settings.voiceBoost === true} onChange={(voiceBoost) => save({ voiceBoost })} />

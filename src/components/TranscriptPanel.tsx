@@ -31,6 +31,7 @@ import { providerFor, useStore } from "../store";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type Settings } from "../lib/settings";
 import { lang, t, tk, tr, useLang } from "../lib/i18n";
 import { isNoted, notedKeys, useNotes } from "../lib/notes";
+import { activeIndex } from "../lib/cueTrack";
 
 const SOURCE_LABEL: Record<string, string> = { youtube: tk("YouTube 字幕"), "youtube-auto": tk("YouTube 自动字幕"), rss: tk("节目方文字稿"), whisper: tk("本机识别"), cloud: tk("云端识别"), qiaomu: tk("精读站原文 · 时间为估算"), "qiaomu-timed": tk("精读站原文"), podscribe: tk("Podscribe 文字稿") };
 
@@ -45,14 +46,7 @@ function sourceLabel(source: string) {
   return t("字幕");
 }
 
-export function activeIndex(segments: Segment[], time: number): number {
-  let lo = 0, hi = segments.length - 1, found = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (segments[mid].start <= time + 0.15) { found = mid; lo = mid + 1; } else hi = mid - 1;
-  }
-  return found;
-}
+export { activeIndex };
 
 function highlight(text: string, query: string) {
   if (!query) return text;

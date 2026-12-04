@@ -1,3 +1,10 @@
+/**
+ * [INPUT]: depends on reading.ts (scales, fonts, setters), cueTrack.ts (the episode's lines), the store (settings, time)
+ * [OUTPUT]: exports openSubtitleTune / closeSubtitleTune, SubtitleTuneHost (the Aa half-sheet), SubSizeSliders
+ * [POS]: the one place subtitle style is tuned. A pinned live preview shows the line being played, drawn with the
+ *        transcript list's own classes, so every slider and font tap is seen at once while the sheet covers the list.
+ * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ */
 import { createPortal } from "react-dom";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
@@ -21,6 +28,8 @@ import {
   subScale,
 } from "../lib/reading";
 import type { Settings } from "../lib/settings";
+import type { Episode } from "../lib/api";
+import { activeIndex, useCueTrack } from "../lib/cueTrack";
 import { useStore } from "../store";
 
 const useTuneSheet = create<{ open: boolean; isVideo: boolean }>(() => ({ open: false, isVideo: false }));
@@ -69,7 +78,7 @@ function RangeSlider({
 }
 
 /** Dual independent Chinese / Original font-size sliders, shared by Settings › 阅读与字幕 and the Aa quick sheet. */
-export function SubSizeSliders({ showReset = true }: { showReset?: boolean }) {
+export function SubSizeSliders({ showReset = true, zhOn = true, origOn = true }: { showReset?: boolean; zhOn?: boolean; origOn?: boolean }) {
   const settings = useStore((s) => s.settings);
   useLang((s) => s.lang);
   const zh = subScale(settings);
@@ -81,24 +90,24 @@ export function SubSizeSliders({ showReset = true }: { showReset?: boolean }) {
 
   return (
     <div className="sub-size-sliders">
-      <RangeSlider
-        label={t("中文字号")}
+      {zhOn && <RangeSlider
+        label={origOn ? t("中文字号") : t("字号")}
         value={zh}
         min={SCALE_MIN}
         max={SCALE_MAX}
         step={0.05}
         display={`${Math.round(zh * 100)}%`}
         onChange={setSubScale}
-      />
-      <RangeSlider
-        label={t("原文字号")}
+      />}
+      {origOn && <RangeSlider
+        label={zhOn ? t("原文字号") : t("字号")}
         value={orig}
         min={SCALE_MIN}
         max={SCALE_MAX}
         step={0.05}
         display={`${Math.round(orig * 100)}%`}
         onChange={setOrigScale}
-      />
+      />}
       {showReset && customized && (
         <div className="sub-size-foot">
           <button
@@ -123,13 +132,33 @@ export function SubSizeSliders({ showReset = true }: { showReset?: boolean }) {
 }
 
 /** Mount once on episode views so the Aa sheet can be opened from the toolbar, actions sheet, or theater mode. */
-export function SubtitleTuneHost() {
+export function SubtitleTuneHost({ ep }: { ep: Episode }) {
   const { open, isVideo } = useTuneSheet(useShallow((s) => ({ open: s.open, isVideo: s.isVideo })));
   if (!open) return null;
-  return <SubtitleTuneSheet isVideo={isVideo} onClose={closeSubtitleTune} />;
+  return <SubtitleTuneSheet ep={ep} isVideo={isVideo} onClose={closeSubtitleTune} />;
 }
 
-function SubtitleTuneSheet({ isVideo, onClose }: { isVideo: boolean; onClose: () => void }) {
+/** The line being played (or the first one), in the transcript list's own markup: `.lines .line-text .zh/.orig`
+ *  read --sub-scale, --sub-orig-scale and --sub-font, so the preview changes exactly as the list behind does. */
+function TunePreview({ ep, mode, origFirst }: { ep: Episode; mode: string; origFirst: boolean }) {
+  const track = useCueTrack(ep.id);
+  const time = useStore((s) => (s.current?.id === ep.id ? s.time : ep.progress ?? 0));
+  const segs = track?.segs ?? [];
+  const i = segs.length ? Math.max(0, activeIndex(segs, time)) : -1;
+  const orig = i >= 0 ? segs[i].text : t("示例字幕：这里会显示正在播放的那一句。");
+  const zh = i >= 0 ? track?.items[i] ?? null : null;
+  const zhEl = zh && mode !== "original" ? <p className="zh">{zh}</p> : null;
+  const origEl = mode !== "translation" || !zh ? <p className="orig">{orig}</p> : null;
+  return (
+    <div className="sub-tune-preview lines" aria-hidden>
+      <div className="line active">
+        <div className="line-text">{origFirst ? <>{origEl}{zhEl}</> : <>{zhEl}{origEl}</>}</div>
+      </div>
+    </div>
+  );
+}
+
+function SubtitleTuneSheet({ ep, isVideo, onClose }: { ep: Episode; isVideo: boolean; onClose: () => void }) {
   const { settings, saveSettings } = useStore(
     useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings }))
   );
@@ -191,6 +220,13 @@ function SubtitleTuneSheet({ isVideo, onClose }: { isVideo: boolean; onClose: ()
     (settings.subtitleSize ?? "m") !== "m" ||
     lift !== 0;
 
+  const track = useCueTrack(ep.id);
+  const hasZh = !!track?.items.some(Boolean);
+  const mode = settings.subtitleMode ?? "bilingual";
+  // Only the sliders that change something on screen: a Chinese show with no translation has one line, one size.
+  const zhOn = !track || (hasZh && mode !== "original");
+  const origOn = !track || mode !== "translation" || !hasZh;
+
   const fontName = (id: keyof typeof SUB_FONTS) =>
     id === "system" ? t("系统字体") : t(POSTER_FONTS.find((f) => f.id === SUB_FONTS[id])?.name ?? "");
 
@@ -227,6 +263,8 @@ function SubtitleTuneSheet({ isVideo, onClose }: { isVideo: boolean; onClose: ()
             <X size={15} aria-hidden />
           </button>
         </div>
+
+        <TunePreview ep={ep} mode={mode} origFirst={settings.subtitleOrder === "orig-first"} />
 
         <div className="sub-tune-body">
           {isVideo && (
@@ -300,7 +338,7 @@ function SubtitleTuneSheet({ isVideo, onClose }: { isVideo: boolean; onClose: ()
           )}
 
           <div className="sub-tune-block">
-            <SubSizeSliders showReset={false} />
+            <SubSizeSliders showReset={false} zhOn={zhOn} origOn={origOn} />
           </div>
 
           <div className="sub-tune-block">

@@ -1629,6 +1629,9 @@ body.tape-seek .seek::-webkit-slider-thumb { border-radius: 3px; width: 12px; he
 .model-elsewhere { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--text-2); line-height: 1.6; }
 /* Settings › 阅读与字幕 */
 .subtitle-overlay p, .asub-line p, .lines .line-text p { font-family: var(--sub-font, inherit); }
+/* The transcript list follows the same 中文字号 / 原文字号 sliders (Aa) as every other subtitle. */
+.lines .line-text .zh { font-size: calc(15px * var(--sub-scale, 1)); }
+.lines .line-text .orig { font-size: calc(13.5px * var(--sub-orig-scale, var(--sub-scale, 1))); }
 .subtitle-overlay .sub-zh { font-size: calc(clamp(15px, 1.7vw, 22px) * var(--sub-scale, 1)); }
 .subtitle-overlay .sub-orig { font-size: calc(clamp(12px, 1.25vw, 16px) * var(--sub-orig-scale, var(--sub-scale, 1))); }
 .video.theater .subtitle-overlay .sub-zh { font-size: calc(clamp(22px, 2.6vw, 40px) * var(--sub-scale, 1)); }
@@ -1637,7 +1640,7 @@ body.tape-seek .seek::-webkit-slider-thumb { border-radius: 3px; width: 12px; he
 :root[data-next-line="off"] .asub-line.next { display: none; }
 :root[data-sub-look="outline"] .video .subtitle-overlay p { background: transparent !important; backdrop-filter: none !important;
   text-shadow: 0 0 2px #000, 0 0 2px #000, 0 1px 3px rgba(0,0,0,.9), 0 0 8px rgba(0,0,0,.6); }
-.chat .msg, .msg.assistant, .msg.user { font-size: calc(14px * var(--chat-scale, 1)); }
+.chat .msg, .msg.assistant, .msg.user { font-family: var(--chat-font, inherit); font-size: var(--chat-size, 16px); }
 /* Settings › 阅读与字幕 */
 .reading { display: flex; flex-direction: column; gap: 14px; }
 .reading-preview { position: relative; height: 130px; border-radius: 12px; overflow: hidden; background: linear-gradient(135deg, #2c3442, #121418); display: flex; align-items: flex-end; justify-content: center; }
@@ -1826,8 +1829,8 @@ button.track-pick:focus-visible { background: var(--line); color: var(--text); }
 :root[data-read-stamps="hide"] .deep-body .markdown .stamp-range,
 :root[data-read-stamps="hide"] .summary .markdown .stamp,
 :root[data-read-stamps="hide"] .summary .markdown .stamp-range,
-:root[data-read-stamps="hide"] .msg .markdown .stamp,
-:root[data-read-stamps="hide"] .msg .markdown .stamp-range {
+:root[data-chat-stamps="hide"] .msg .markdown .stamp,
+:root[data-chat-stamps="hide"] .msg .markdown .stamp-range {
   display: none;
 }
 

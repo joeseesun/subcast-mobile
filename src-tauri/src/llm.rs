@@ -185,6 +185,7 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
         .unwrap_or_else(|| body.chars().take(200).collect());
     match status {
         401 | 403 => anyhow!("API Key 无效或没有权限：{msg}"),
+        402 => anyhow!("账户余额不足，请到模型服务商充值：{msg}"),
         404 => anyhow!("模型或地址不存在：{msg}"),
         429 => anyhow!("请求太频繁或额度不足：{msg}"),
         _ => anyhow!("模型服务出错（{status}）：{msg}"),
@@ -214,6 +215,8 @@ fn initial_thinking_ctrl(base_url: &str, model: &str, mode: &str) -> ThinkingCtr
         ThinkingCtrl::EffortNone
     }
 }
+
+fn is_bad_request(status: u16) -> bool { status == 400 || status == 422 }
 
 fn step_down_budget(budget: &mut u32, omit_max_tokens: &mut bool, anthropic: bool) -> bool {
     if *budget > 32_768 { *budget = 32_768; return true; }
@@ -302,7 +305,8 @@ pub async fn chat_with_thinking(
             if status.is_success() { break res; }
             let body = res.text().await.unwrap_or_default();
             let l = body.to_lowercase();
-            if status.as_u16() == 400 && tries < 6 {
+            // DeepSeek reports bad parameters as 422 (OpenAI and most relays as 400): both get the same step-downs.
+            if is_bad_request(status.as_u16()) && tries < 6 {
                 if !anthropic && !completion_tokens && l.contains("max_completion_tokens") {
                     completion_tokens = true;
                     continue;
@@ -311,7 +315,8 @@ pub async fn chat_with_thinking(
                     json = false;
                     continue;
                 }
-                if !anthropic && thinking_ctrl != ThinkingCtrl::None && (l.contains("thinking") || l.contains("reasoning") || l.contains("unknown") || l.contains("unsupported") || l.contains("extra") || l.contains("invalid") || l.contains("unrecognized") || l.contains("supported values")) {
+                let about_budget = l.contains("max_tokens") || l.contains("max_completion_tokens") || l.contains("max_output");
+                if !anthropic && thinking_ctrl != ThinkingCtrl::None && !about_budget && (l.contains("thinking") || l.contains("reasoning") || l.contains("unknown") || l.contains("unsupported") || l.contains("extra") || l.contains("invalid") || l.contains("unrecognized") || l.contains("supported values")) {
                     thinking_ctrl = if thinking_ctrl == ThinkingCtrl::EffortNone && (l.contains("none") || l.contains("reasoning_effort") || l.contains("supported values")) {
                         ThinkingCtrl::EffortLow
                     } else {
@@ -520,6 +525,8 @@ mod reply_tests {
         assert_eq!(initial_thinking_ctrl("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-max", "off"), ThinkingCtrl::EnableThinkingFalse);
         assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "off"), ThinkingCtrl::EffortNone);
         assert_eq!(initial_thinking_ctrl("https://api.openai.com/v1", "gpt-5", "high"), ThinkingCtrl::None);
+        assert!(is_bad_request(400) && is_bad_request(422), "DeepSeek's 422 Invalid Parameters gets the same step-downs");
+        assert!(!is_bad_request(401) && !is_bad_request(402));
 
         let mut b = 65_536;
         let mut omit = false;

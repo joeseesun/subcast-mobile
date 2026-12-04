@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { SkeletonArticle } from "./Skeleton";
 import { ArticleMoreMenu } from "./ArticleMoreMenu";
 import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
-import { ReadPrefsButton } from "./ReadPrefs";
+import { ReadPrefsButton, StampsToggle } from "./ReadPrefs";
 import { htmlToMarkdown } from "../lib/exportMd";
 import { cleanArticleHtmlForPrint, savePdfDocument } from "../lib/exportPdf";
 import { date, duration } from "../lib/format";
@@ -89,6 +89,7 @@ export function DeepRead({ ep, children, onMissing }: { ep: Episode; children?: 
       <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
         <ReadAlongControls owner={owner} sentences={marked.sentences} />
         <span className="spacer" />
+        <StampsToggle />
         <ReadPrefsButton />
         <ArticleMoreMenu
           title={t("乔木精读")}
