@@ -360,7 +360,7 @@
   overflow: hidden;
 }
 .m-ep-top .mobile-caption .asub {
-  --cap-scale: clamp(0.9, var(--sub-scale, 1), 1.15);
+  --cap-scale: clamp(0.9, var(--sub-scale, 1), 1.35); /* fixed two-line box under the cover: room for 135%, not 200% */
   --cap-zh: calc(15px * var(--cap-scale));
   --cap-orig: calc(13px * var(--cap-scale));
   --cap-only: calc(14.5px * var(--cap-scale));

@@ -569,6 +569,7 @@ const dict: Record<string, string> = {
   "API Key 无效或没有权限：{msg}": "The API Key is invalid or lacks permission: {msg}",
   "模型或地址不存在：{msg}": "The model or URL doesn't exist: {msg}",
   "请求太频繁或额度不足：{msg}": "Too many requests or not enough quota: {msg}",
+  "账户余额不足，请到模型服务商充值：{msg}": "Not enough balance — top up with your model provider: {msg}",
   "模型服务出错（{status}）：{msg}": "Model service error ({status}): {msg}",
   "请先在设置里填写 API Key": "Enter an API Key in Settings first",
   "连不上模型服务：{e}": "Can't reach the model service: {e}",

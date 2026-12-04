@@ -1629,6 +1629,9 @@ body.tape-seek .seek::-webkit-slider-thumb { border-radius: 3px; width: 12px; he
 .model-elsewhere { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--text-2); line-height: 1.6; }
 /* Settings › 阅读与字幕 */
 .subtitle-overlay p, .asub-line p, .lines .line-text p { font-family: var(--sub-font, inherit); }
+/* The transcript list follows the same 中文字号 / 原文字号 sliders (Aa) as every other subtitle. */
+.lines .line-text .zh { font-size: calc(15px * var(--sub-scale, 1)); }
+.lines .line-text .orig { font-size: calc(13.5px * var(--sub-orig-scale, var(--sub-scale, 1))); }
 .subtitle-overlay .sub-zh { font-size: calc(clamp(15px, 1.7vw, 22px) * var(--sub-scale, 1)); }
 .subtitle-overlay .sub-orig { font-size: calc(clamp(12px, 1.25vw, 16px) * var(--sub-orig-scale, var(--sub-scale, 1))); }
 .video.theater .subtitle-overlay .sub-zh { font-size: calc(clamp(22px, 2.6vw, 40px) * var(--sub-scale, 1)); }
