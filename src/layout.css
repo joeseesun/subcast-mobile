@@ -621,11 +621,17 @@
 .m-episode .deep-head :is(.ra-icon, .icon-btn) > svg { width: 17px; height: 17px; }
 .m-episode .deep-head .aa-btn { font-size: 15.5px; line-height: 1; }
 .m-episode .deep-head > :last-child { margin-inline-end: -6px; }
+/* While reading aloud, the article head becomes the second tier of the tab bar: pulled up flush under it
+   (cancels the article's 16px top padding), full width, no radius or shadow, and the same hairline below,
+   so tabs and player read as one header instead of a pill floating in the text. */
 .m-episode .deep-head.ra-on {
-  top: 6px;
-  margin-inline: -10px;
-  padding: 6px 10px;
-  border-bottom: 0;
+  top: 0;
+  margin: -16px calc(-1 * var(--gutter)) 14px;
+  padding: 6px var(--gutter);
+  border-radius: 0;
+  box-shadow: none;
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  border-bottom: 1px solid var(--line);
 }
 .m-episode .article-head {
   padding: 2px 0 12px;
