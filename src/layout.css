@@ -624,8 +624,10 @@
 /* While reading aloud, the article head becomes the second tier of the tab bar: pulled up flush under it
    (cancels the article's 16px top padding), full width, no radius or shadow, and the same hairline below,
    so tabs and player read as one header instead of a pill floating in the text. */
+/* WebKit sticks below the scroller's padding: .deep-read / .summary scroll themselves with 16px on top,
+   so top: 0 left a 16px strip of text above the bar. -16px reaches the scroller's edge, under the tabs. */
 .m-episode .deep-head.ra-on {
-  top: 0;
+  top: -16px;
   margin: -16px calc(-1 * var(--gutter)) 14px;
   padding: 6px var(--gutter);
   border-radius: 0;
