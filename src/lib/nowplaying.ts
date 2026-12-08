@@ -4,9 +4,11 @@ import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore } from "../store";
 import { STORE } from "./edition";
-import { IS_MAC } from "./i18n";
+import { IS_MAC, t } from "./i18n";
 import { snipNow } from "./notes";
 import { showName } from "./picks";
+import { resumeReadAlongAfterBackground, seekReading, toggleReading, useReadAlong } from "./readAlong";
+import { resumeSpeakingAfterBackground, stopSpeaking } from "./tts";
 
 declare global {
   interface Window {
@@ -70,9 +72,48 @@ export function startNowPlaying() {
       reconcileTimer = undefined;
     }
   };
+  const isReadAloudActive = () => {
+    const s = useStore.getState();
+    const ra = useReadAlong.getState();
+    if (ra.owner && (ra.state === "playing" || ra.state === "loading" || (ra.state === "paused" && !s.playing))) {
+      return { kind: "readAlong" as const, ra, s };
+    }
+    if (s.speaking) return { kind: "tts" as const, ra, s };
+    return null;
+  };
   const push = (force = false) => {
     const s = useStore.getState();
     const ep = s.current;
+    const read = isReadAloudActive();
+    if (read) {
+      const playing = read.kind === "readAlong"
+        ? (read.ra.state === "playing" || read.ra.state === "loading")
+        : true;
+      const total = read.kind === "readAlong" ? read.ra.sentences.length : 0;
+      const pos = read.kind === "readAlong" ? read.ra.index : 0;
+      const rate = s.settings.ttsRate ?? 1;
+      const id = `readaloud:${read.kind === "readAlong" ? read.ra.owner : (ep?.id ?? "tts")}`;
+      const key = `${id}|${playing}|${pos}|${total}|${rate}`;
+      if (!force && key === lastKey && Date.now() - lastPush < 15_000) return;
+      lastKey = key;
+      lastPush = Date.now();
+      const artist = read.kind === "readAlong" && total > 0
+        ? `${t("精读朗读")} · ${pos + 1}/${total}`
+        : t("朗读");
+      void send({
+        episodeId: id,
+        title: ep?.title || "SubCast",
+        artist,
+        artwork: ep?.cover,
+        duration: total,
+        position: pos,
+        rate,
+        playing,
+        skipForward: 1,
+        skipBackward: 1,
+      });
+      return;
+    }
     if (!ep || (STORE && IS_MAC && ep.videoId)) {
       if (lastKey) { lastKey = ""; void invoke("plugin:mobile|clear_now_playing").catch(() => {}); }
       return;
@@ -97,13 +138,41 @@ export function startNowPlaying() {
   };
   const unsubscribe = useStore.subscribe((s, prev) => {
     if (s.playing !== prev.playing) clearReconcile();
-    if (s.current?.id !== prev.current?.id || s.playing !== prev.playing || s.length !== prev.length) push(true);
+    if (s.current?.id !== prev.current?.id || s.playing !== prev.playing || s.speaking !== prev.speaking || s.length !== prev.length || s.settings.ttsRate !== prev.settings.ttsRate) push(true);
     else if (Math.abs(s.time - prev.time) > 3) push(true); // a seek
     else push();
+  });
+  const unsubscribeReadAlong = useReadAlong.subscribe((ra, prev) => {
+    if (ra.owner !== prev.owner || ra.state !== prev.state || ra.index !== prev.index || ra.sentences.length !== prev.sentences.length) {
+      push(true);
+    }
   });
 
   const listener = addPluginListener<{ action: string; position?: number }>("mobile", "remote", ({ action, position }) => {
     const s = useStore.getState();
+    const read = isReadAloudActive();
+    if (read) {
+      clearReconcile();
+      if (action === "background-prepare") return;
+      if (action === "background-resume") {
+        if (read.kind === "readAlong") resumeReadAlongAfterBackground();
+        else resumeSpeakingAfterBackground();
+        reconcileTimer = window.setTimeout(() => { reconcileTimer = undefined; push(true); }, 1_200);
+        return;
+      }
+      if (read.kind === "readAlong") {
+        const playing = read.ra.state === "playing" || read.ra.state === "loading";
+        if (action === "play") { if (!playing) toggleReading(); }
+        else if (action === "pause" || action === "interruption") { if (playing) toggleReading(); }
+        else if (action === "toggle") toggleReading();
+        else if (action === "forward") seekReading(read.ra.index + 1);
+        else if (action === "back") seekReading(read.ra.index - 1);
+      } else {
+        if (action === "pause" || action === "interruption" || action === "toggle") stopSpeaking();
+      }
+      window.setTimeout(() => push(true), 80);
+      return;
+    }
     if (action === "snip" && s.current) { void snipNow(s.current, position ?? s.time); return; }
     const p = s.player;
     if (!p) return;
@@ -139,6 +208,7 @@ export function startNowPlaying() {
     delete window.__subcastBack;
     clearReconcile();
     unsubscribe();
+    unsubscribeReadAlong();
     void listener.then((handle) => handle?.unregister()).catch(() => {});
   };
 }
