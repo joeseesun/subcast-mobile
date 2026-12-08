@@ -460,33 +460,10 @@ function useSystemPlayback(ep: Episode, src: string, video: boolean, onFallback:
   return command;
 }
 
+/** Native iOS/Android player for podcast audio; YouTube video on iOS uses InlineEmbedVideo. */
 function SystemAudio({ ep, src, onFallback }: { ep: Episode; src: string; onFallback: (failure: SystemFailure) => void }) {
   useSystemPlayback(ep, src, false, onFallback);
   return null;
-}
-
-function SystemVideo({ ep, src, onFallback }: { ep: Episode; src: string; onFallback: (failure: SystemFailure) => void }) {
-  const stage = useRef<HTMLDivElement>(null);
-  const { playing, loading } = useStore(useShallow((s) => ({ playing: s.playing, loading: !!s.loadingSince })));
-  const command = useSystemPlayback(ep, src, true, onFallback);
-  const cues = useCueTimeline(ep);
-  useEffect(() => { if (command && cues) void command("video-cues", { cues }).catch(() => {}); }, [command, cues]);
-  const layout = useMemo(() => command ? (value: object) => command("video-layout", { layout: value }) : null, [command]);
-  useNativeVideoLayout(stage, layout);
-  return <div className="system-video-frame" ref={stage} data-system-video>
-    <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" />
-    <button className="inline-video-toggle" aria-label={playing || loading ? t("暂停") : t("播放")} onClick={() => {
-      const { player } = useStore.getState();
-      selectionFeedback();
-      if (player?.episodeId === ep.id) player.toggle(); else togglePendingPlayback(ep.id);
-    }}>
-      {!playing && <span>{loading ? <Loader2 size={24} className="spin" /> : <BrandGlyph name="play" size={29} />}</span>}
-    </button>
-    <button className="inline-fullscreen" aria-label={t("全屏播放")} onClick={() => {
-      if (command) void command("video-fullscreen").catch(() => toggleTheater(true));
-      else toggleTheater(true);
-    }}><Maximize2 size={19} /></button>
-  </div>;
 }
 
 type VoiceBoostChain = { ctx: AudioContext; boost: BiquadFilterNode; hp: BiquadFilterNode };
@@ -777,30 +754,24 @@ function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: st
   </div>;
 }
 
-/** On iOS, direct video uses AVPlayer with the system full-screen controls.
- * Android tries the embed first. Each failed source advances at most once. */
+/** On iOS, YouTube always plays inline in YouTube's official IFrame player (native WKWebView with https origin
+ *  and bilingual subtitles, matching the App Store build). Android tries the embed first. */
 export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
   ep: Episode; overlay?: React.ReactNode; onUnplayable?: () => void; onRecoveryChange?: (showing: boolean) => void;
 }) {
   // The store edition plays YouTube only in YouTube's own embedded player.
-  const routes = STORE ? ["embed"] as const : IS_MAC ? ["native-hls", "relay-hls", "relay-mp4", "embed"] as const : ["embed", "relay-hls", "relay-mp4", "mp4"] as const;
+  const routes = STORE ? ["embed"] as const : ["embed", "relay-hls", "relay-mp4", "mp4"] as const;
   const [attempt, setAttempt] = useState(0);
-  const [webAttempt, setWebAttempt] = useState(-1);
   const [media, setMedia] = useState<{ url: string; kind: "hls" | "mp4"; attempt: number } | null>(null);
   const [reason, setReason] = useState("");
-  const [openingBackup, setOpeningBackup] = useState(false);
   const [embedFailed, setEmbedFailed] = useState(false);
   const route = routes[attempt];
-  const nativeBackup = IS_MAC && !STORE && route === "embed";
-  // Store edition: when the inline embed fails, YouTube's player in a native sheet is the backup.
-  const embedBackup = IS_MAC && (nativeBackup || (STORE && !route));
-  // Store edition on iPhone: YouTube's own player embedded inline in a native WKWebView (with https origin so
+  // On iPhone/iPad, YouTube's own player embedded inline in a native WKWebView (with https origin so
   // YouTube never returns error 153), and bilingual subtitles drawn inside it.
-  const sheetOnly = STORE && IS_MAC;
-  const showingRecovery = sheetOnly ? embedFailed : (!route || nativeBackup);
+  const iosInlineEmbed = IS_MAC;
+  const showingRecovery = iosInlineEmbed ? embedFailed : !route;
   const theater = useStore((s) => s.theater);
   const pending = useStore((s) => s.playWhenReady === ep.id);
-  const cues = useCueTimeline(ep);
   const fail = (message: string) => {
     const s = useStore.getState();
     if (s.current?.id !== ep.id || !s.current.videoId) return;
@@ -812,51 +783,30 @@ export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
   useEffect(() => { onRecoveryChange?.(showingRecovery); }, [showingRecovery, onRecoveryChange]);
   useEffect(() => {
     useStore.setState({ bufferedUntil: 0 });
-    if (sheetOnly) return;
+    if (iosInlineEmbed) return;
     if (showingRecovery) {
       useStore.setState({ playing: false, loadingSince: null, playWhenReady: null });
       return;
     }
     if (route === "embed") return;
     let active = true;
-    void api.youtubeStream(ep.videoId!, route, route !== "native-hls").then((result) => {
+    void api.youtubeStream(ep.videoId!, route, true).then((result) => {
       if (active) setMedia({ ...result, attempt });
     }).catch((err) => { if (active) fail(tr(String(err?.message ?? err))); });
     return () => { active = false; };
   }, [ep.id, attempt]);
   useEffect(() => () => { if (useStore.getState().theater) toggleTheater(false); }, []);
-  const openBackup = async () => {
-    if (openingBackup) return;
-    setOpeningBackup(true);
-    try {
-      const time = await invoke<number>("plugin:mobile|podcast_audio", {
-        command: {
-          action: "present-embed", session: ep.id, youtubeID: ep.videoId, value: useStore.getState().time,
-          youtubeLabels: { title: t("视频"), close: t("关闭"), unavailable: t("暂时无法播放视频") },
-          cues: cues ?? [],
-        },
-      });
-      if (useStore.getState().current?.id === ep.id && Number.isFinite(time)) {
-        useStore.setState({ time });
-        void api.setProgress(ep.id, time).catch(() => {});
-      }
-    } catch {
-      useStore.getState().notify(t("暂时无法播放视频"));
-    } finally {
-      setOpeningBackup(false);
-    }
-  };
   const openVideo = () => {
     const time = Math.floor(useStore.getState().time);
     void openUrl(`https://www.youtube.com/watch?v=${ep.videoId}&t=${time}s`);
   };
-  if (sheetOnly) return (
+  if (iosInlineEmbed) return (
     <div className={`video ${theater ? "theater" : ""}`}>
       {embedFailed ? (
         <div className="video-error" role="status">
           <div>
             <p title={reason}>{t("暂时无法播放视频")}</p>
-            {reason && <p className="video-error-reason">{reason}</p>}
+            {reason && reason !== t("暂时无法播放视频") && <p className="video-error-reason">{reason}</p>}
             <div className="row-actions">
               <button className="btn primary sm" onClick={() => { setEmbedFailed(false); setAttempt((n) => n + 1); playSoon(ep.id); }}>{t("重试")}</button>
               {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
@@ -874,23 +824,17 @@ export function YouTubePlayer({ ep, overlay, onUnplayable, onRecoveryChange }: {
     <div className={`video ${theater ? "theater" : ""}`}>
       {showingRecovery ? <div className="video-error" role="status">
         <div>
-          <p title={reason}>{nativeBackup ? t("换一种方式播放") : t("暂时无法播放视频")}</p>
-          {reason && <p className="video-error-reason">{reason}</p>}
+          <p title={reason}>{t("暂时无法播放视频")}</p>
+          {reason && reason !== t("暂时无法播放视频") && <p className="video-error-reason">{reason}</p>}
           <div className="row-actions">
-            {embedBackup && <button className="btn primary sm" disabled={openingBackup} onClick={() => void openBackup()}><BrandGlyph name="play" size={17} />{t("在应用内观看")}</button>}
-            <button className="btn sm" onClick={() => { playSoon(ep.id); setMedia(null); setWebAttempt(-1); setAttempt(0); }}>{t("重试")}</button>
+            <button className="btn primary sm" onClick={() => { playSoon(ep.id); setMedia(null); setAttempt(0); }}>{t("重试")}</button>
             {onUnplayable && <button className="btn sm" onClick={onUnplayable}>{t("仅音频")}</button>}
-            {(STORE || !IS_MAC) && <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>}
+            <button className="btn sm" onClick={openVideo}>{t("在 YouTube 打开")}</button>
           </div>
         </div>
       </div> : route === "embed" ? <EmbedVideo ep={ep} onBlocked={fail} onError={fail} /> :
         media?.attempt === attempt ? (
-          IS_MAC && webAttempt !== attempt
-            ? <SystemVideo key={attempt} ep={ep} src={media.url} onFallback={(failure) => {
-                if (failure === "bridge") setWebAttempt(attempt);
-                else fail(t("视频地址失效，请稍后再试"));
-              }} />
-            : <NativeVideo key={attempt} ep={ep} src={media.url} kind={media.kind} onFail={() => fail(t("视频地址失效，请稍后再试"))} />
+          <NativeVideo key={attempt} ep={ep} src={media.url} kind={media.kind} onFail={() => fail(t("视频地址失效，请稍后再试"))} />
         ) :
         <button className="video-loading" onClick={() => { selectionFeedback(); togglePendingPlayback(ep.id); }} aria-label={pending ? t("暂停") : t("播放")}>
           <img src={`https://i.ytimg.com/vi/${ep.videoId}/hqdefault.jpg`} alt="" />

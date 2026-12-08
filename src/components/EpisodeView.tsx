@@ -311,8 +311,8 @@ export function EpisodeView({ id }: { id: string }) {
       if (!active) return;
       const current = useStore.getState().current;
       if (current?.id === e.id && !current.audioUrl && e.audioUrl) {
-        // The store edition switches to the audio that just arrived rather than staying on the video sheet.
-        const toAudio = STORE && IS_MAC && !!current.videoId && !current.explicitVideo;
+        // On iOS, YouTube uses the inline embedded player, so prefer podcast audio once it arrives.
+        const toAudio = IS_MAC && !!current.videoId && !current.explicitVideo;
         const s = useStore.getState();
         const resume = toAudio && (s.playing || !!s.loadingSince || s.playWhenReady === e.id);
         useStore.setState(toAudio
@@ -578,7 +578,7 @@ function EpisodeBody({ ep, tab, setTab }: { ep: Episode; tab: Tab; setTab: (t: T
   const preferAudio = useStore((s) => s.settings.audioOnlyByDefault);
   const both = !!ep.videoId && canPlayEpisodeAudio(ep, saved, !STORE && !IS_MAC);
   const audioMode = isCurrent ? !current.videoId
-    : !ep.videoId || (both && (preferAudio || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl)));
+    : !ep.videoId || (both && (preferAudio || (!navigator.onLine && saved) || (IS_MAC && !!ep.audioUrl)));
   const showVideo = !!ep.videoId && !audioMode;
   // Only the reader's own drag folds the player; the transcript following playback scrolls by itself and must not.
   const onListDrag = (e: React.TouchEvent<HTMLElement>) => {
