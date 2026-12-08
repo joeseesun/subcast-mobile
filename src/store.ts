@@ -240,7 +240,7 @@ export const useStore = create<State>((set, get) => ({
     const s = get();
     if (s.current?.id === ep.id) return;
     const saved = isSaved(ep.id);
-    const preferAudio = s.settings.audioOnlyByDefault || (!navigator.onLine && saved) || (STORE && IS_MAC && !!ep.audioUrl);
+    const preferAudio = s.settings.audioOnlyByDefault || (!navigator.onLine && saved) || (IS_MAC && !!ep.audioUrl);
     const current = episodeForPlayback(ep, preferAudio ? "audio" : "video", saved, !STORE && !IS_MAC);
     const requested = s.playWhenReady === ep.id;
     set({

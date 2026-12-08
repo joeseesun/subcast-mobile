@@ -3,7 +3,6 @@
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore } from "../store";
-import { STORE } from "./edition";
 import { IS_MAC, t } from "./i18n";
 import { snipNow } from "./notes";
 import { showName } from "./picks";
@@ -114,7 +113,7 @@ export function startNowPlaying() {
       });
       return;
     }
-    if (!ep || (STORE && IS_MAC && ep.videoId)) {
+    if (!ep || (IS_MAC && ep.videoId)) {
       if (lastKey) { lastKey = ""; void invoke("plugin:mobile|clear_now_playing").catch(() => {}); }
       return;
     }

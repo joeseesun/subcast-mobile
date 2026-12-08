@@ -8,7 +8,6 @@ import type { Episode } from "../lib/api";
 import { YouTubePlayer } from "./Players";
 import { useStore } from "../store";
 import { IS_MAC, t } from "../lib/i18n";
-import { STORE } from "../lib/edition";
 
 interface Slot { ep: Episode; el: HTMLElement; overlay?: React.ReactNode; onUnplayable?: () => void; onRecoveryChange?: (showing: boolean) => void }
 interface Dock { slot: Slot | null; /** The episode playing in the floating window after its page closed. */ floating: { ep: Episode; overlay?: React.ReactNode } | null }
@@ -22,7 +21,7 @@ export function VideoSlot({ ep, overlay, onUnplayable, onRecoveryChange, onClick
     useVideoDock.setState({ slot: { ep, el, overlay, onUnplayable, onRecoveryChange }, floating: null });
     return () => {
       const s = useStore.getState();
-      const keep = !(STORE && IS_MAC) && s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || s.player?.systemVideo);
+      const keep = !IS_MAC && s.current?.id === ep.id && (s.playing || s.playWhenReady === ep.id || s.player?.systemVideo);
       useVideoDock.setState((d) => (d.slot?.el === el ? { slot: null, floating: keep ? { ep, overlay } : null } : d));
     };
   }, [ep.id]);
