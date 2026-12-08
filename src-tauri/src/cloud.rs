@@ -15,7 +15,7 @@ const RATE: u32 = 16_000;
 #[serde(rename_all = "camelCase")]
 pub struct CloudAsr {
     pub id: String,
-    /// "doubao" | "openai"
+    /// "doubao" | "deepseek" | "mimo" | "openai"
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -66,11 +66,68 @@ pub fn wav_bytes_i16(samples: &[i16], rate: u32) -> Vec<u8> {
 
 fn client() -> reqwest::Client { net::client() }
 
+pub fn configured_key(cfg: &CloudAsr) -> Result<String> {
+    if cfg.protocol == "mimo" && cfg.model != "mimo-v2.5-asr" {
+        return Err(anyhow!("MiMo 音频识别请选择 mimo-v2.5-asr 模型"));
+    }
+    if cfg.id == crate::llm::MIMO_PLAN_ID {
+        let _ = crate::llm::mimo_plan_base(&cfg.base_url)?;
+        if let Some(key) = crate::llm::get_key(&format!("asr.{}", cfg.id)).filter(|k| !k.trim().is_empty()) {
+            return Ok(key);
+        }
+        return crate::llm::mimo_plan_key();
+    }
+    let shared = match cfg.id.as_str() {
+        "deepseek" | "mimo" | "openai" | "siliconflow" | "groq" | "stepfun" => Some(cfg.id.as_str()),
+        "glm" => Some("zhipu"),
+        _ => None,
+    };
+    let key = crate::llm::get_key(&format!("asr.{}", cfg.id)).filter(|key| !key.trim().is_empty())
+        .or_else(|| shared.and_then(crate::llm::get_key)).unwrap_or_default();
+    if cfg.needs_key.unwrap_or(true) && key.is_empty() {
+        return Err(anyhow!("请先在设置里填写这个识别服务的 API Key"));
+    }
+    Ok(key)
+}
+
+fn parse_mimo_asr(body: &str, pcm: Option<&[i16]>, offset: f64, len: f64) -> Result<Vec<Segment>> {
+    let value: Value = serde_json::from_str(body).map_err(|_| anyhow!("MiMo 返回了无法解析的识别结果"))?;
+    if let Some(error) = value.get("error") {
+        return Err(anyhow!("MiMo 识别失败：{}", error["message"].as_str().unwrap_or("服务返回错误")));
+    }
+    if value["choices"][0]["finish_reason"].as_str() == Some("length") {
+        return Err(anyhow!("音频识别结果不完整，请缩短识别片段"));
+    }
+    let text = value["choices"][0]["message"]["content"].as_str()
+        .ok_or_else(|| anyhow!("MiMo 没有返回识别文本"))?.trim();
+    Ok(if text.is_empty() { vec![] } else { time_text_i16(text, pcm, offset, len) })
+}
+
 async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice: Option<&[i16]>, offset: f64, len: f64, language: &str, ctx: &crate::asr::AsrContext) -> Result<Vec<Segment>> {
-    let base = cfg.base_url.trim().trim_end_matches('/');
+    let is_mimo_plan = cfg.id == crate::llm::MIMO_PLAN_ID;
+    let base = if is_mimo_plan {
+        crate::llm::mimo_plan_base(&cfg.base_url)?
+    } else {
+        cfg.base_url.trim().trim_end_matches('/').to_string()
+    };
     let mut last = String::new();
     for attempt in 0..3 {
-        let res = if cfg.protocol == "deepseek" {
+        let res = if cfg.protocol == "mimo" {
+            let audio = base64::engine::general_purpose::STANDARD.encode(&wav);
+            let language = if matches!(language, "zh" | "en") { language } else { "auto" };
+            let http = if is_mimo_plan { net::client_without_redirects()? } else { client() };
+            http.post(format!("{base}/chat/completions"))
+                .header("api-key", key)
+                .json(&json!({
+                    "model": cfg.model,
+                    "messages": [{ "role": "user", "content": [{
+                        "type": "input_audio", "input_audio": { "data": format!("data:audio/wav;base64,{audio}") }
+                    }] }],
+                    "asr_options": { "language": language },
+                    "stream": false
+                }))
+                .timeout(std::time::Duration::from_secs(180)).send().await
+        } else if cfg.protocol == "deepseek" {
             // DeepSeek ASR (https://api-docs.deepseek.com/guides/asr): one WAV of ≤120 s / 8 MiB per request.
             let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("input.wav").mime_str("audio/wav")?;
             client().post(format!("{base}/v1/tools/asr")).bearer_auth(key).multipart(reqwest::multipart::Form::new().part("file", part))
@@ -140,6 +197,8 @@ async fn recognize_chunk(cfg: &CloudAsr, key: &str, wav: Vec<u8>, samples_slice:
                     if status.as_u16() == 401 || status.as_u16() == 403 { return Err(anyhow!("识别服务拒绝了请求：Key 无效或没有权限（{detail}）")); }
                     if status.is_client_error() && status.as_u16() != 429 { return Err(anyhow!("识别服务出错（{status}）：{detail}")); }
                     last = format!("{status} {detail}");
+                } else if cfg.protocol == "mimo" {
+                    return parse_mimo_asr(&body, samples_slice, offset, len);
                 } else if cfg.protocol == "deepseek" {
                     let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("DeepSeek 返回了无法解析的结果"))?;
                     if let Some(err) = v.get("error") { return Err(anyhow!("DeepSeek 识别失败：{}", err["message"].as_str().unwrap_or(&err.to_string()))); }
@@ -224,16 +283,13 @@ pub async fn transcribe_stream(
     on_progress: impl Fn(f64),
     on_chunk: impl Fn(&[Segment]),
 ) -> Result<Vec<Segment>> {
-    // DeepSeek recognition uses the same key as DeepSeek for Q&A when it has none of its own.
-    let key = crate::llm::get_key(&format!("asr.{}", cfg.id)).filter(|k| !k.is_empty())
-        .or_else(|| (cfg.protocol == "deepseek").then(|| crate::llm::get_key("deepseek")).flatten()).unwrap_or_default();
-    if cfg.needs_key.unwrap_or(true) && key.is_empty() { return Err(anyhow!("请先在设置里填写这个识别服务的 API Key")); }
+    let key = configured_key(cfg)?;
     let target_secs = cfg.chunk_secs.unwrap_or(if cfg.protocol == "doubao" { 300.0 } else { 20.0 }).max(4.0);
     let max_secs = (target_secs * 1.35).min(if cfg.protocol == "deepseek" { 118.0 } else { 360.0 }).max(target_secs);
     let chunks = crate::vad::split_audio_chunks_i16(&samples, RATE, target_secs, max_secs);
     let total = chunks.len().max(1);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let parallel = match cfg.protocol.as_str() { "doubao" => 2, "deepseek" => 4, _ => 4 };
+    let parallel = match cfg.protocol.as_str() { "doubao" | "mimo" => 2, "deepseek" => 4, _ => 4 };
     let slots = tokio::sync::Semaphore::new(parallel);
     let parts: Vec<Vec<Segment>> = futures_util::future::try_join_all(chunks.into_iter().map(|(offset, end_sec, s_idx, e_idx)| {
         let (key, cfg, cancel, done, on_progress, on_chunk, slots) = (key.clone(), cfg.clone(), cancel.clone(), &done, &on_progress, &on_chunk, &slots);
@@ -327,4 +383,46 @@ pub async fn list_models(p: &crate::llm::Provider) -> Result<Vec<String>> {
     ids.sort();
     ids.dedup();
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mimo_asr_text_and_rejects_truncation() {
+        let ok = r#"{"choices":[{"finish_reason":"stop","message":{"content":"Hello world. Second sentence."}}]}"#;
+        let segs = parse_mimo_asr(ok, None, 10.0, 6.0).unwrap();
+        assert!(!segs.is_empty());
+        assert!((segs[0].start - 10.0).abs() < 1e-6);
+
+        let truncated = r#"{"choices":[{"finish_reason":"length","message":{"content":"cut off"}}]}"#;
+        assert!(parse_mimo_asr(truncated, None, 0.0, 5.0).is_err());
+
+        let err = r#"{"error":{"message":"invalid api key"}}"#;
+        assert!(parse_mimo_asr(err, None, 0.0, 5.0).is_err());
+    }
+
+    #[test]
+    fn validates_mimo_asr_model_and_plan_base() {
+        let bad_model = CloudAsr {
+            id: "mimo".into(),
+            protocol: "mimo".into(),
+            base_url: "https://api.xiaomimimo.com/v1".into(),
+            model: "mimo-v2.6-pro".into(),
+            chunk_secs: Some(30.0),
+            needs_key: Some(true),
+        };
+        assert!(configured_key(&bad_model).is_err());
+
+        let bad_plan = CloudAsr {
+            id: crate::llm::MIMO_PLAN_ID.into(),
+            protocol: "mimo".into(),
+            base_url: "https://evil.example/v1".into(),
+            model: "mimo-v2.5-asr".into(),
+            chunk_secs: Some(30.0),
+            needs_key: Some(true),
+        };
+        assert!(configured_key(&bad_plan).is_err());
+    }
 }

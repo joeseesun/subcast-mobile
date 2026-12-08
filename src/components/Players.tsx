@@ -642,7 +642,7 @@ function hideYouTubeCaptions(player: any) {
   try { player.unloadModule?.("captions"); player.unloadModule?.("cc"); } catch { /* not loaded */ }
 }
 
-export const RATES = [0.8, 1, 1.15, 1.25, 1.5, 1.75, 2];
+export const RATES = [0.8, 1, 1.15, 1.25, 1.5, 1.75, 2, 3];
 
 /** Store edition on iOS: YouTube's official IFrame player embedded inline over the video slot with bilingual captions. */
 function InlineEmbedVideo({ ep, onFailed }: { ep: Episode; onFailed: (reason: string) => void }) {

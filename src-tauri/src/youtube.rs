@@ -1,5 +1,5 @@
-//! YouTube captions without the viewer's cookies: ask InnerTube's player endpoint as a mobile client
-//! (the same route as youtube-transcript-api and yt-dlp, ported from qiaomu-clipper), then fetch the chosen track.
+//! YouTube captions and streams: full mobile builds share the WebView session and web player proof
+//! (with InnerTube mobile client fallback); store and desktop builds use InnerTube mobile clients.
 use crate::model::Segment;
 use crate::net;
 use crate::transcript;
@@ -30,6 +30,19 @@ const CLIENTS: &[(&str, &str, Option<u32>)] = &[
     ("IOS", "20.10.3", None),
     ("ANDROID_VR", "1.60.19", Some(32)),
 ];
+
+pub async fn lookup<T>(future: impl std::future::Future<Output = Result<T>>, seconds: u64) -> Result<T> {
+    #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
+    {
+        let _ = seconds;
+        future.await
+    }
+    #[cfg(not(all(any(target_os = "ios", target_os = "android"), not(feature = "store"))))]
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), future).await
+            .map_err(|_| anyhow!("YouTube 访问超时，请检查网络或代理"))?
+    }
+}
 
 fn client_headers(name: &str, version: &str) -> Option<(&'static str, String)> {
     match name {
@@ -99,8 +112,8 @@ fn tracks_of(player: &Value, video_id: &str, client_name: &str, agent: &str) -> 
         .flatten()
         .filter_map(|t| {
             let url = t["baseUrl"].as_str()?;
-            // Token-gated tracks need the web player's proof; skip them.
-            if url.contains("exp=xpe") { return None; }
+            // Token-gated tracks need the web player's proof; skip them unless fetched via WEB_SESSION.
+            if url.contains("exp=xpe") && client_name != "WEB_SESSION" { return None; }
             Some(Track { video_id: video_id.into(), client_name: client_name.into(), agent: agent.into(), base_url: url.to_string(), language: t["languageCode"].as_str().unwrap_or("und").to_string(), auto: t["kind"].as_str() == Some("asr") })
         })
         .collect()
@@ -247,6 +260,25 @@ pub fn parse_oembed(v: &Value) -> Option<VideoInfo> {
 }
 
 pub async fn video_info(video_id: &str) -> Result<VideoInfo> {
+    #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
+    {
+        match crate::youtube_session::info(video_id).await {
+            Ok(response) => {
+                let info = video_info_from_player(&response["player"], video_id, "WEB_SESSION", response["agent"].as_str().unwrap_or(net::UA));
+                if !info.tracks.is_empty() || !info.title.is_empty() {
+                    return Ok(info);
+                }
+            }
+            Err(session_err) => {
+                let mut list = clients();
+                list.sort_by_key(|(name, _, _)| name != "IOS");
+                if let Ok(info) = video_info_from(video_id, list, true).await {
+                    return Ok(info);
+                }
+                return Err(session_err);
+            }
+        }
+    }
     let mut list = clients();
     list.sort_by_key(|(name, _, _)| name != "IOS");
     video_info_from(video_id, list, true).await
@@ -357,6 +389,22 @@ impl StreamUse {
 }
 
 pub async fn streams(video_id: &str, purpose: StreamUse) -> Result<Streams> {
+    #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
+    {
+        if !matches!(purpose, StreamUse::Hls) {
+            if let Ok(resolved) = crate::youtube_session::resolve(video_id).await {
+                let out = Streams {
+                    hls: None,
+                    mp4: resolved["mp4Url"].as_str().map(str::to_string),
+                    audio: resolved["audioUrl"].as_str().map(str::to_string),
+                    ua: resolved["agent"].as_str().unwrap_or(net::UA).to_string(),
+                };
+                if purpose.accepts(&out) {
+                    return Ok(out);
+                }
+            }
+        }
+    }
     use futures_util::{stream, StreamExt};
     let mut list = clients();
     if matches!(purpose, StreamUse::Mp4) {
@@ -414,6 +462,38 @@ async fn resolve_stream(video_id: &str, purpose: StreamUse, name: String, versio
     let out = Streams { hls: sd["hlsManifestUrl"].as_str().map(str::to_string), mp4, audio, ua };
     if purpose.accepts(&out) { return Ok(out); }
     Err(anyhow!("YouTube 没有给出可直接播放的地址"))
+}
+
+#[cfg_attr(not(all(any(target_os = "ios", target_os = "android"), not(feature = "store"))), allow(unused_mut))]
+pub async fn download_audio(
+    video_id: &str,
+    dest: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
+    {
+        match crate::youtube_session::download_audio(video_id, dest, cancel, &mut progress).await {
+            Ok(()) => return Ok(()),
+            Err(err) if cancel.load(std::sync::atomic::Ordering::Relaxed) => return Err(err),
+            Err(session_err) => {
+                if let Ok(s) = streams(video_id, StreamUse::Audio).await {
+                    if let Some(url) = s.audio {
+                        if download_stream(&url, &s.ua, dest, cancel, &mut progress).await.is_ok() {
+                            return Ok(());
+                        }
+                    }
+                }
+                return Err(session_err);
+            }
+        }
+    }
+    #[cfg(not(all(any(target_os = "ios", target_os = "android"), not(feature = "store"))))]
+    {
+        let s = streams(video_id, StreamUse::Audio).await?;
+        let url = s.audio.ok_or_else(|| anyhow!("YouTube 没有给出这个视频的音频地址"))?;
+        download_stream(&url, &s.ua, dest, cancel, progress).await
+    }
 }
 
 /// Downloads a googlevideo stream in 8 MB ranges (a single request is throttled to real-time speed).
@@ -623,6 +703,13 @@ async fn fetch_hls_vtt(playlist_url: &str, body: &str, agent: &str) -> Vec<Segme
 }
 
 async fn read_track(track: &Track) -> Result<Vec<Segment>> {
+    #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
+    if track.client_name == "WEB_SESSION" {
+        let body = crate::youtube_session::caption(&track.base_url).await?;
+        let rows = transcript::parse_youtube(&body);
+        if !rows.is_empty() { return Ok(rows); }
+        return Err(anyhow!("字幕下载失败"));
+    }
     let base = &track.base_url;
     let without_format = Regex::new(r"&fmt=[^&]*").unwrap().replace_all(base, "").to_string();
     let urls = if without_format.contains("hls_playlist") || without_format.contains(".m3u8") || !without_format.contains('?') {

@@ -13,6 +13,19 @@ tauri::ios_plugin_binding!(init_plugin_mobile);
 
 pub struct Mobile<R: Runtime>(#[allow(dead_code)] Option<tauri::plugin::PluginHandle<R>>);
 
+pub async fn youtube_session<R: Runtime>(app: &tauri::AppHandle<R>, command: Value) -> Result<Value, String> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let handle = app.state::<Mobile<R>>().0.clone().ok_or("YouTube 原生模块不可用")?;
+        handle.run_mobile_plugin_async("youtubeSession", command).await.map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = (app, command);
+        Err("YouTube 原生会话仅支持移动端".into())
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareArgs { text: Option<String>, path: Option<String>, mime: Option<String>, title: Option<String> }

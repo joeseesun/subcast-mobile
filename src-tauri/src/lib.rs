@@ -24,6 +24,7 @@ mod translate;
 mod uiserver;
 mod vad;
 mod youtube;
+mod youtube_session;
 
 use model::*;
 use rusqlite::Connection;
@@ -52,6 +53,13 @@ impl AppState {
         let flag = Arc::new(AtomicBool::new(false));
         self.jobs.lock().unwrap().insert(id.to_string(), flag.clone());
         flag
+    }
+    fn transcription_job(&self, id: &str) -> Res<Arc<AtomicBool>> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.contains_key(id) { return Err("这集正在生成字幕".into()); }
+        let flag = Arc::new(AtomicBool::new(false));
+        jobs.insert(id.to_string(), flag.clone());
+        Ok(flag)
     }
     fn done(&self, id: &str) { self.jobs.lock().unwrap().remove(id); }
 }
@@ -1144,8 +1152,7 @@ async fn youtube_stream(app: AppHandle, state: State<'_, AppState>, video_id: St
     asr::streams::init(&state.data);
     let mode = mode.unwrap_or_else(|| if cfg!(target_os = "ios") { "native-hls".into() } else { "mp4".into() });
     if mode == "audio" {
-        let streams = tokio::time::timeout(std::time::Duration::from_secs(18), youtube::streams(&video_id, youtube::StreamUse::Audio)).await
-            .map_err(|_| "获取音轨超时".to_string())?.map_err(e)?;
+        let streams = youtube::lookup(youtube::streams(&video_id, youtube::StreamUse::Audio), 18).await.map_err(e)?;
         let audio = streams.audio.ok_or("YouTube 没有给出这个视频的音频地址")?;
         return Ok(VideoStream { url: hlsproxy::proxied(&audio, &streams.ua, true).await.map_err(e)?, kind: "mp4" });
     }
@@ -1167,8 +1174,7 @@ async fn youtube_stream(app: AppHandle, state: State<'_, AppState>, video_id: St
                 "relay-hls" => youtube::StreamUse::Hls,
                 _ => youtube::StreamUse::Video,
             };
-            let s = tokio::time::timeout(std::time::Duration::from_secs(12), youtube::streams(&video_id, purpose)).await
-                .map_err(|_| "获取视频地址超时，请检查网络或代理".to_string())?.map_err(e)?;
+            let s = youtube::lookup(youtube::streams(&video_id, purpose), 12).await.map_err(e)?;
             let url = match mode.as_str() {
                 "mp4" | "relay-mp4" => s.mp4,
                 "relay-hls" => s.hls,
@@ -1192,11 +1198,31 @@ async fn audio_stream(url: String) -> Res<String> { hlsproxy::audio(&url).await.
 #[tauri::command]
 async fn prepare_youtube() -> Res<()> { Ok(()) }
 
+#[tauri::command]
+fn youtube_access_status() -> Res<youtube_session::Status> { youtube_session::status().map_err(e) }
+
+#[tauri::command]
+async fn youtube_disconnect() -> Res<()> { youtube_session::disconnect().await.map_err(e) }
+
+#[tauri::command]
+fn youtube_import_session(content: String) -> Res<youtube_session::Status> { youtube_session::import(&content).map_err(e) }
+
+#[tauri::command]
+async fn youtube_sign_in() -> Res<youtube_session::Status> { youtube_session::sign_in().await.map_err(e) }
+
+#[tauri::command]
+async fn youtube_check_access(video_id: String) -> Res<Value> { youtube_session::check(&video_id).await.map_err(e) }
+
+#[tauri::command]
+async fn youtube_safari_settings() -> Res<()> { youtube_session::safari_settings().await.map_err(e) }
+
+#[tauri::command]
+fn youtube_diagnostics() -> Res<String> { youtube_session::diagnostics().map_err(e) }
+
 // ---- offline -------------------------------------------------------------------------------------------
 
 #[tauri::command]
 async fn download_episode(app: AppHandle, state: State<'_, AppState>, episode_id: String) -> Res<offline::Saved> {
-    if let Some(s) = offline::find(&state.data, &episode_id) { return Ok(s); }
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
     let job = format!("dl:{episode_id}");
     let cancel = state.job(&job);
@@ -1230,6 +1256,11 @@ fn dir_bytes(p: &std::path::Path) -> u64 {
 async fn full_notes(state: State<'_, AppState>, episode_id: String) -> Res<Option<String>> {
     if let Some(cached) = db::get_blob(&state.db.lock().unwrap(), &episode_id, "notes-full").map_err(e)? { return Ok(Some(cached).filter(|s| !s.is_empty())); }
     let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
+    fetch_full_notes(&state, &ep).await
+}
+
+async fn fetch_full_notes(state: &AppState, ep: &Episode) -> Res<Option<String>> {
+    if let Some(cached) = db::get_blob(&state.db.lock().unwrap(), &ep.id, "notes-full").map_err(e)? { return Ok(Some(cached).filter(|s| !s.is_empty())); }
     let have = ep.notes.as_deref().map(|n| n.chars().count()).unwrap_or(0);
     let mut best: Option<String> = None;
     let mut reached = false;
@@ -1245,7 +1276,7 @@ async fn full_notes(state: State<'_, AppState>, episode_id: String) -> Res<Optio
     // Only keep it when it really is longer; "" marks "checked, nothing better" so we don't ask again.
     let out = best.filter(|b| b.chars().count() > have + 40);
     if out.is_none() && !reached { return Ok(None); } // offline or blocked: try again next time
-    db::set_blob(&state.db.lock().unwrap(), &episode_id, "notes-full", out.as_deref().unwrap_or("")).map_err(e)?;
+    db::set_blob(&state.db.lock().unwrap(), &ep.id, "notes-full", out.as_deref().unwrap_or("")).map_err(e)?;
     Ok(out)
 }
 
@@ -1364,44 +1395,38 @@ async fn shared_exists(state: State<'_, AppState>, episode_ids: Vec<String>, lan
 
 #[tauri::command]
 async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: String, model: String, language: String, cloud: Option<cloud::CloudAsr>) -> Res<Transcript> {
-    let ep = db::get_episode(&state.db.lock().unwrap(), &episode_id).map_err(e)?.ok_or("节目不存在")?;
+    let _ = model; // phones have no local recogniser: every transcription is a cloud one
+    let cancel = state.transcription_job(&episode_id)?;
+    let result = transcribe_episode(&app, &state, &episode_id, language, cloud, cancel).await;
+    state.done(&episode_id);
+    match &result {
+        Ok(_) => asr_emit(&app, &episode_id, "done", 1.0, None, None),
+        Err(m) => asr_emit(&app, &episode_id, "error", 0.0, Some(m.clone()), None),
+    }
+    result
+}
+
+async fn transcribe_episode(app: &AppHandle, state: &AppState, episode_id: &str, language: String, cloud: Option<cloud::CloudAsr>, cancel: Arc<AtomicBool>) -> Res<Transcript> {
+    if let Some(cached) = db::get_transcript(&state.db.lock().unwrap(), episode_id).map_err(e)?.filter(|t| !t.segments.is_empty()) {
+        return Ok(cached);
+    }
+    let ep = db::get_episode(&state.db.lock().unwrap(), episode_id).map_err(e)?.ok_or("节目不存在")?;
     // Someone else may have shared this episode's subtitles; a hit skips the download + ASR pass
     // entirely (and works even without a local model).
     let share_keys = shared::keys(&ep);
-    if let Some(t) = take_shared(&state, &ep, None).await {
-        asr_emit(&app, &episode_id, "done", 1.0, None, None);
+    if let Some(t) = take_shared(state, &ep, None).await {
         return Ok(t);
     }
-    let _ = model; // phones have no local recogniser: every transcription is a cloud one
     if cloud.is_none() { return Err("请先在 设置 › 字幕 里选一个云端识别服务并填好 Key".into()); }
-    let cancel = state.job(&episode_id);
-    let work = state.data.join("work").join(&episode_id);
+    cloud::configured_key(cloud.as_ref().unwrap()).map_err(e)?;
     let result = async {
-        let _ = tokio::fs::create_dir_all(&work).await;
-        asr_emit(&app, &episode_id, "download", 0.0, None, None);
-        let audio = if let Some(saved) = offline::find(&state.data, &episode_id) {
-            PathBuf::from(saved.path)
-        } else if let Some(vid) = ep.video_id.as_ref().filter(|_| !cfg!(feature = "store")) {
-            let s = youtube::streams(vid, youtube::StreamUse::Audio).await.map_err(e)?;
-            let url = s.audio.ok_or("YouTube 没有给出这个视频的音频地址")?;
-            let dest = work.join("audio.m4a");
-            let (app2, id2) = (app.clone(), episode_id.clone());
-            youtube::download_stream(&url, &s.ua, &dest, &cancel, move |got, total| {
-                asr_emit(&app2, &id2, "download", total.map(|t| got as f64 / t.max(1) as f64).unwrap_or(0.0), None, None);
-            }).await.map_err(e)?;
-            dest
-        } else {
-            let url = ep.audio_url.clone().ok_or("这集没有音频地址")?;
-            let dest = work.join(format!("audio.{}", offline::audio_ext(&url)));
-            let app2 = app.clone();
-            let id2 = episode_id.clone();
-            asr::download(&url, &dest, &cancel, move |got, total| {
-                let p = total.map(|t| got as f64 / t as f64).unwrap_or(0.0);
-                asr_emit(&app2, &id2, "download", p, None, None);
-            }).await.map_err(e)?;
-            dest
-        };
-        asr_emit(&app, &episode_id, "transcribe", 0.0, None, None);
+        let _ = youtube_session::keep_awake(episode_id, true).await;
+        asr_emit(app, episode_id, "download", 0.0, None, None);
+        let saved = offline::download(&state.data, &ep, cancel.clone(), |progress| {
+            asr_emit(app, episode_id, "download", progress.unwrap_or(0.0), None, None);
+        }).await.map_err(e)?;
+        let audio = PathBuf::from(saved.path);
+        asr_emit(app, episode_id, "transcribe", 0.0, None, None);
         // What the episode says about itself helps spell names and terms (asr_context.rs). The "useShowNotes"
         // setting (default on) can turn it off; it is dropped when its script doesn't match the spoken language.
         let use_notes = {
@@ -1419,7 +1444,7 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
             let ep_notes = match cached_full {
                 Some(n) => n,
                 None if ep.notes.as_deref().map(|s| s.chars().count()).unwrap_or(0) < 800 => {
-                    full_notes(state.clone(), ep.id.clone()).await.ok().flatten().or_else(|| ep.notes.clone()).unwrap_or_default()
+                    fetch_full_notes(state, &ep).await.ok().flatten().or_else(|| ep.notes.clone()).unwrap_or_default()
                 }
                 None => ep.notes.clone().unwrap_or_default(),
             };
@@ -1453,11 +1478,11 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
             hotwords: hotwords.clone(),
         };
         let app2 = app.clone();
-        let id2 = episode_id.clone();
+        let id2 = episode_id.to_string();
         let app3 = app.clone();
-        let id3 = episode_id.clone();
+        let id3 = episode_id.to_string();
         let out = if let Some(cfg) = &cloud {
-            asr_emit(&app, &episode_id, "transcribe", 0.01, Some("正在解码音频".into()), None);
+            asr_emit(app, episode_id, "transcribe", 0.01, Some("正在解码音频".into()), None);
             let src = audio.clone();
             let samples = tokio::task::spawn_blocking(move || asr::decode_16k_mono(&src)).await.map_err(e)?.map_err(e)?;
             let segments = cloud::transcribe_stream(
@@ -1490,8 +1515,7 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
         let _ = db::set_blob(&state.db.lock().unwrap(), &ep.id, "asr-meta", &made_by.to_string());
         Ok(t)
     }.await;
-    let _ = tokio::fs::remove_dir_all(&work).await;
-    state.done(&episode_id);
+    let _ = youtube_session::keep_awake(episode_id, false).await;
     // Share what we just made, so the next person listening to this episode skips transcribing.
     if let (Ok(t), false) = (&result, share_keys.is_empty()) {
         let (share_on, install) = {
@@ -1503,7 +1527,7 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
         };
         if share_on {
             let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
-            let want_zh = preferred_zh_lang(&preferred_ui_lang(&state, None));
+            let want_zh = preferred_zh_lang(&preferred_ui_lang(state, None));
             let translation = {
                 let conn = state.db.lock().unwrap();
                 let items: Vec<Option<String>> = t.segments.iter().map(|s| db::tr_get(&conn, &short_hash(&format!("{want_zh}|{}", s.text), 24)).ok().flatten()).collect();
@@ -1526,10 +1550,6 @@ async fn transcribe(app: AppHandle, state: State<'_, AppState>, episode_id: Stri
                 if let Ok(action) = shared::upload(&share_keys, meta, &segs).await { let _ = app2.emit("shared-upload", action); }
             });
         }
-    }
-    match &result {
-        Ok(_) => asr_emit(&app, &episode_id, "done", 1.0, None, None),
-        Err(m) => asr_emit(&app, &episode_id, "error", 0.0, Some(m.clone()), None),
     }
     result
 }
@@ -1921,6 +1941,7 @@ pub fn run() {
                 let _ = net::set_proxy(s["proxy"].as_str().unwrap_or(""));
             }
             llm::init_store(&data);
+            youtube_session::init(app.handle().clone());
             curated_video::init_cache_dir(app.path().app_cache_dir().unwrap_or_else(|_| data.clone()));
             // Release builds serve the interface over http://localhost (YouTube's embedded player refuses pages
             // from tauri:// or http://tauri.localhost: no valid origin), bound before the window opens and kept
@@ -1939,6 +1960,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            youtube_access_status, youtube_disconnect, youtube_import_session, youtube_sign_in, youtube_check_access, youtube_safari_settings, youtube_diagnostics,
             add_subscription, youtube_channel_feed, refresh_show, refresh_all, list_shows, mark_show_seen, list_episodes, recent_episodes, get_episode, remove_show,
             set_progress, set_watched, mark_show_watched, search_podcasts, search_show, search_library, library_stats, load_transcript, fetch_official_transcript, official_transcript_doc, transcribe, save_transcript, cancel_job,
             get_blob, set_blob, get_settings, set_settings, set_api_key, has_api_key, llm_chat, translate_texts, shared_transcript, shared_exists, shared_guide, share_guide, shared_article, share_article, shared_chapters, share_chapters, log_listen, listening_stats, export_opml, share_translation, ui_ready, refresh_config, youtube_stream, audio_stream, prepare_youtube, youtube_tracks, use_youtube_track, qiaomu_detail, preview_show, list_models, tts_speak, tts_synthesize, clear_tts_cache, cached_show, save_image,

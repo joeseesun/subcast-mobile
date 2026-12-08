@@ -75,6 +75,14 @@ class MobilePlugin: Plugin {
   private let editingHandler = EditingStateHandler()
   private var articlePDF: ArticlePDF?
   private var speechRenders: [UUID: SpeechRender] = [:]
+  private let youtubeAccess = YouTubeSession()
+
+  @objc public func youtubeSession(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(YouTubeSessionArgs.self)
+    DispatchQueue.main.async {
+      self.youtubeAccess.execute(invoke, args: args, host: self.manager.viewController)
+    }
+  }
 
   private static let canvasColor = UIColor { traits in
     traits.userInterfaceStyle == .dark

@@ -22,6 +22,8 @@ import { configureMemory, fillFromMemory, flush as flushMemory, importItems, put
 import { beginLive, feedLive, finishLive, stopLive } from "./liveTranslate";
 import { startPlaceholders } from "./machinePlaceholder";
 import { asrLog } from "./playbackLog";
+import { refreshSaved } from "./offline";
+import { resolveAsr } from "./transcription";
 import { providerFor, useStore } from "../store";
 
 // Messages and errors are kept as the backend wrote them (so they can be matched) and translated with tr() where shown.
@@ -146,13 +148,17 @@ export async function loadTranscript(ep: Episode) {
 }
 
 export async function generateTranscript(ep: Episode, model: string, language: string) {
+  const running = useJobs.getState().asr[ep.id];
+  if (running && (running.stage === "download" || running.stage === "transcribe")) return;
   patch("asr", ep.id, { stage: "download", progress: 0, live: [] });
   beginLive(ep, language);
   asrLog.start(ep.id, ep.title);
   try {
     const { settings } = useStore.getState();
-    const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
+    const resolved = settings.asrEngine !== "local" ? await resolveAsr(settings) : { service: undefined, ready: true };
+    const cloud = resolved.service;
     let t = await api.transcribe(ep.id, model, language, cloud);
+    void refreshSaved();
     asrLog.done(ep.id, `${t.source}${cloud ? "" : `:${model}`}`);
     const sentencedLive = await finishLive(ep.id, t).catch(() => null);
     if (sentencedLive) t = await adoptLiveSentencing(ep, t, sentencedLive);
@@ -169,6 +175,7 @@ export async function generateTranscript(ep: Episode, model: string, language: s
     void useStore.getState().reloadShows();
     autoTranslate(ep);
   } catch (e) {
+    void refreshSaved();
     const job = useJobs.getState().asr[ep.id];
     stopLive(ep.id);
     asrLog.fail(ep.id, rawErrorText(e));

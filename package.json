@@ -18,12 +18,15 @@
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
+    "bgutils-js": "^4.0.3",
+    "googlevideo": "^5.1.0",
     "hls.js": "^1.5.20",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.460.0",
     "qrcode-generator": "^1.4.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "youtubei.js": "^18.3.0",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
@@ -31,6 +34,7 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
+    "esbuild": "^0.28.2",
     "playwright-core": "1.65.1",
     "typescript": "~6.0.3",
     "vite": "^8.0.16"

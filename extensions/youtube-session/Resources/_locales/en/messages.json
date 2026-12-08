@@ -1,0 +1,11 @@
+{
+  "extensionDescription": { "message": "Connect your Safari YouTube login session to SubCast on this device." },
+  "consent": { "message": "When you select “Connect SubCast”, this extension reads your YouTube login session and saves it only in this device’s Keychain for SubCast on this device." },
+  "instructions": { "message": "Sign in to YouTube in Safari, then allow this extension to access youtube.com." },
+  "connect": { "message": "Connect SubCast" },
+  "connecting": { "message": "Connecting…" },
+  "connected": { "message": "Connected to SubCast. Your session is saved in this device’s Keychain." },
+  "loginRequired": { "message": "No usable YouTube login session was found. Sign in to YouTube in Safari and allow access to youtube.com. Older iOS versions may require an upgrade to iOS 18 or later." },
+  "permissionRequired": { "message": "Unable to read the session. Allow this extension to access youtube.com in Safari and try again." },
+  "connectionFailed": { "message": "Unable to save the session. Check that SubCast is installed, unlock your device and try again." }
+}
