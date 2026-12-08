@@ -155,17 +155,21 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         // gesture bar heights as CSS variables (in CSS pixels).
         ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val d = v.resources.displayMetrics.density
             safeTop = bars.top / d
             safeBottom = bars.bottom / d
             safeLeft = bars.left / d
             safeRight = bars.right / d
+            val imeBottom = maxOf(0f, (ime.bottom - bars.bottom) / d)
             v.post {
                 webView.evaluateJavascript(
                     "document.documentElement.style.setProperty('--safe-top','${safeTop}px');" +
                         "document.documentElement.style.setProperty('--safe-bottom','${safeBottom}px');" +
                         "document.documentElement.style.setProperty('--safe-left','${safeLeft}px');" +
-                        "document.documentElement.style.setProperty('--safe-right','${safeRight}px');",
+                        "document.documentElement.style.setProperty('--safe-right','${safeRight}px');" +
+                        "document.documentElement.style.setProperty('--ime-bottom','${imeBottom}px');" +
+                        "window.dispatchEvent(new CustomEvent('subcast-ime',{detail:{bottom:${imeBottom}}}));",
                     null,
                 )
             }

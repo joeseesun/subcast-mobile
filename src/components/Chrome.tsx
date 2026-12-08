@@ -5,7 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useShallow } from "zustand/react/shallow";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AudioLines, ChevronLeft, ChevronRight, ClipboardPaste, Link2, ListMusic, Loader2, Plus, Search, X, Import } from "lucide-react";
 import { api, errorText } from "../lib/api";
@@ -164,16 +164,34 @@ export function MiniPlayer() {
 }
 
 export function Modal({ title, onClose, children, wide, head, className, done }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean; head?: React.ReactNode; className?: string; done?: boolean }) {
+  const bodyRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [onClose]);
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const ensureFocusedVisible = () => {
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || !body.contains(active) || !/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
+      window.setTimeout(() => {
+        if (document.activeElement === active) active.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }, 120);
+    };
+    body.addEventListener("focusin", ensureFocusedVisible);
+    window.addEventListener("subcast-ime", ensureFocusedVisible);
+    return () => {
+      body.removeEventListener("focusin", ensureFocusedVisible);
+      window.removeEventListener("subcast-ime", ensureFocusedVisible);
+    };
+  }, []);
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className={`modal ${wide ? "wide" : ""} ${className ?? ""}`} role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">{head ?? <h3>{title}</h3>}{done ? <button className="sheet-done" onClick={onClose}>{t("完成")}</button> : <button className="sheet-close" onClick={onClose} aria-label={t("关闭")}><X aria-hidden size={14} /></button>}</div>
-        <div className="modal-body">{children}</div>
+        <div className="modal-body" ref={bodyRef}>{children}</div>
       </div>
     </div>
   );

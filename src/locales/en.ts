@@ -1922,6 +1922,7 @@ const dict: Record<string, string> = {
   "请选择 Netscape 或 JSON 格式的 Cookie 文件": "Select a Netscape or JSON cookie file.",
   "Cookie 有效期无效": "Invalid cookie expiration date.",
   "文件中没有有效的 YouTube 登录会话，请先在浏览器登录": "The file contains no valid YouTube sign-in session. Sign in using your browser first.",
+  "精读朗读": "Deep Read Aloud",
 };
 
 export default dict;

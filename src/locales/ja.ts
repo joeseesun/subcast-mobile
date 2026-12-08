@@ -1922,6 +1922,7 @@ const dict: Record<string, string> = {
   "请选择 Netscape 或 JSON 格式的 Cookie 文件": "Netscape または JSON 形式の Cookie ファイルを選択してください。",
   "Cookie 有效期无效": "Cookie の有効期限が無効です。",
   "文件中没有有效的 YouTube 登录会话，请先在浏览器登录": "ファイルに有効な YouTube ログインセッションがありません。先にブラウザでログインしてください。",
+  "精读朗读": "精読の読み上げ",
 };
 
 export default dict;

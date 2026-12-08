@@ -11,8 +11,9 @@ try {
   const base = `http://127.0.0.1:${port}`;
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 
-  for (const { width, height, top, bottom, section, finalSwitch } of [
-    { width: 393, height: 851, top: 24, bottom: 24, section: "通用", finalSwitch: "匿名分享我生成的字幕、译文和导读" },
+  for (const { width, height, top, bottom, section, finalSwitch, webdav, imeBottom } of [
+    { width: 393, height: 600, top: 24, bottom: 24, section: "通用", finalSwitch: "匿名分享我生成的字幕、译文和导读" },
+    { width: 393, height: 851, top: 24, bottom: 24, section: "跨设备同步", webdav: true, imeBottom: 320 },
     { width: 360, height: 400, top: 24, bottom: 20, section: "播放", finalSwitch: "自动连播" },
     { width: 760, height: 340, top: 0, bottom: 16, section: "播放", finalSwitch: "自动连播" },
   ]) {
@@ -45,11 +46,15 @@ try {
       const page = await context.newPage();
       await page.goto(base);
       await page.waitForFunction(() => window.__store?.getState().ready);
-      await page.addStyleTag({ content: `:root { --safe-top: ${top}px; --safe-bottom: ${bottom}px; }` });
+      await page.addStyleTag({ content: `:root { --safe-top: ${top}px; --safe-bottom: ${bottom}px; --ime-bottom: ${imeBottom ?? 0}px; }` });
       await page.evaluate(() => window.__store.getState().openSettings());
       await page.getByRole("button", { name: section, exact: true }).tap();
       const dialog = page.getByRole("dialog", { name: section, exact: true });
       await dialog.waitFor();
+      if (webdav) {
+        await dialog.getByRole("button", { name: /WebDAV/ }).tap();
+        await dialog.getByRole("button", { name: "坚果云", exact: true }).tap();
+      }
       const header = dialog.locator(".modal-head");
       const body = dialog.locator(".modal-body");
       const measurements = await body.evaluate((el) => ({ top: el.scrollTop, room: el.scrollHeight - el.clientHeight }));
@@ -74,8 +79,18 @@ try {
       }));
       await body.evaluate((el) => el.scrollTo(0, el.scrollHeight));
       assert.equal(await body.evaluate((el) => el.scrollTop), measurements.room, "the last row is reachable");
-      const last = await dialog.getByRole("switch", { name: finalSwitch, exact: true }).boundingBox();
-      assert.ok(last.y >= before.y + before.height && last.y + last.height <= height, "the last switch is visible");
+      if (webdav) {
+        const visibleBottom = height - (imeBottom ?? 0);
+        const lastSwitch = await dialog.getByRole("switch", { name: "同时同步当前选用的模型", exact: true }).boundingBox();
+        assert.ok(lastSwitch && lastSwitch.y >= before.y + before.height - 1 && lastSwitch.y + lastSwitch.height <= visibleBottom + 1, "last sync switch stays reachable above the Android IME keyboard");
+        const syncBtnLoc = dialog.getByRole("button", { name: "立即同步", exact: true });
+        await syncBtnLoc.scrollIntoViewIfNeeded();
+        const syncBtn = await syncBtnLoc.boundingBox();
+        assert.ok(syncBtn && syncBtn.y >= before.y + before.height - 1 && syncBtn.y + syncBtn.height <= visibleBottom + 1, "WebDAV sync button stays reachable above the Android IME keyboard");
+      } else {
+        const last = await dialog.getByRole("switch", { name: finalSwitch, exact: true }).boundingBox();
+        assert.ok(last.y >= before.y + before.height && last.y + last.height <= height, "the last switch is visible");
+      }
       assert.deepEqual(await header.boundingBox(), before, "navigation stays still while scrolling");
       await dialog.getByRole("button", { name: "完成", exact: true }).tap();
       await dialog.waitFor({ state: "hidden" });

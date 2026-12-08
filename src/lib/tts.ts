@@ -8,7 +8,23 @@ import { speakSystem, synthesize, type Spoken } from "./voices";
 let session = 0;
 let stopAudio: (() => void) | null = null;
 let activeAudio: HTMLAudioElement | null = null;
+let sharedTtsAudio: HTMLAudioElement | null = null;
 let activeSynthRate = 1;
+
+function getTtsAudio(): HTMLAudioElement {
+  if (!sharedTtsAudio) {
+    sharedTtsAudio = new Audio();
+    sharedTtsAudio.preload = "auto";
+  }
+  return sharedTtsAudio;
+}
+
+export function resumeSpeakingAfterBackground() {
+  if (!useStore.getState().speaking) return;
+  if (activeAudio && activeAudio.paused && !activeAudio.ended) {
+    void activeAudio.play().catch(() => {});
+  }
+}
 
 export function chunks(text: string, max = 900): string[] {
   const parts = text.replace(/\s+\n/g, "\n").split(/(?<=[。！？!?；;\n])/);
@@ -50,13 +66,17 @@ export async function speak(text: string, onError?: (m: string) => void) {
       if (id !== session || !spoken) return;
       if (spoken.kind === "system") { next = fetchPart(i + 1); await speakSystem(parts[i]); if (id !== session) return; continue; }
       next = fetchPart(i + 1);
-      const el = new Audio(spoken.url);
+      const el = getTtsAudio();
+      el.onloadedmetadata = null;
+      el.onended = null;
+      el.onerror = null;
+      el.src = spoken.url;
       activeAudio = el;
       activeSynthRate = spoken.synthesisRate;
       el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
       el.onloadedmetadata = () => { el.playbackRate = Math.max(0.5, Math.min(3, speechRate(useStore.getState().settings.ttsRate) / activeSynthRate)); };
       await new Promise<void>((resolve, reject) => {
-        stopAudio = () => { el.pause(); resolve(); };
+        stopAudio = () => { el.onended = null; el.onerror = null; el.pause(); resolve(); };
         el.onended = () => resolve();
         el.onerror = () => reject(new Error(t("音频播放失败")));
         void el.play().catch(reject);

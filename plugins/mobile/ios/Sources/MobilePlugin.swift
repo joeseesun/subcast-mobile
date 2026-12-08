@@ -69,6 +69,7 @@ class MobilePlugin: Plugin {
   private var skipForwardInterval: Double = 30
   private var skipBackwardInterval: Double = 15
   private var currentRate: Double = 1
+  private var nowPlayingEpisodeId: String?
   private var interruptions: [NSObjectProtocol] = []
   private var viewportObservers: [NSObjectProtocol] = []
   private weak var podcastWebView: WKWebView?
@@ -479,6 +480,10 @@ class MobilePlugin: Plugin {
     }
   }
 
+  private var shouldRouteRemoteToPodcast: Bool {
+    podcast.hasActivePlayer && !(nowPlayingEpisodeId?.hasPrefix("readaloud:") ?? false)
+  }
+
   private func setUpCommands() {
     if commandsReady { return }
     commandsReady = true
@@ -496,7 +501,7 @@ class MobilePlugin: Plugin {
     center.playCommand.addTarget { [weak self] _ in
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativePlay() }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativePlay() }
         else {
           let session = AVAudioSession.sharedInstance()
           try? session.setCategory(.playback, mode: .spokenAudio, options: [])
@@ -510,7 +515,7 @@ class MobilePlugin: Plugin {
     center.pauseCommand.addTarget { [weak self] _ in
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativePause() }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativePause() }
         else { send("pause", nil) }
       }
       return .success
@@ -519,7 +524,7 @@ class MobilePlugin: Plugin {
     center.togglePlayPauseCommand.addTarget { [weak self] _ in
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativeToggle() }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativeToggle() }
         else {
           let session = AVAudioSession.sharedInstance()
           try? session.setCategory(.playback, mode: .spokenAudio, options: [])
@@ -535,7 +540,7 @@ class MobilePlugin: Plugin {
       let interval = (event as? MPSkipIntervalCommandEvent)?.interval
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativeSkip(by: interval ?? self.skipForwardInterval) }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativeSkip(by: interval ?? self.skipForwardInterval) }
         else { send("forward", nil) }
       }
       return .success
@@ -546,7 +551,7 @@ class MobilePlugin: Plugin {
       let interval = (event as? MPSkipIntervalCommandEvent)?.interval
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativeSkip(by: -(interval ?? self.skipBackwardInterval)) }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativeSkip(by: -(interval ?? self.skipBackwardInterval)) }
         else { send("back", nil) }
       }
       return .success
@@ -556,7 +561,7 @@ class MobilePlugin: Plugin {
       guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
       onMain {
         guard let self else { return }
-        if self.podcast.hasActivePlayer { self.podcast.nativeSeek(to: e.positionTime) }
+        if self.shouldRouteRemoteToPodcast { self.podcast.nativeSeek(to: e.positionTime) }
         else { send("seek", e.positionTime) }
       }
       return .success
@@ -583,6 +588,7 @@ class MobilePlugin: Plugin {
         invoke.resolve()
         return
       }
+      self.nowPlayingEpisodeId = args.episodeId
       let sameEpisode = args.episodeId == nil || args.episodeId == self.podcast.currentEpisodeId
       let useNative = self.podcast.hasActivePlayer && sameEpisode
       let effectivePlaying = useNative ? self.podcast.isPlayingOrWantsPlay : args.playing
@@ -641,6 +647,7 @@ class MobilePlugin: Plugin {
 
   @objc public func clearNowPlaying(_ invoke: Invoke) throws {
     DispatchQueue.main.async {
+      self.nowPlayingEpisodeId = nil
       MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
       if #available(iOS 13.0, *) { MPNowPlayingInfoCenter.default().playbackState = .stopped }
     }

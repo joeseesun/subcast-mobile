@@ -29,11 +29,22 @@ const set = (p: Partial<ReadAlong>) => useReadAlong.setState(p);
 
 let gen = 0;
 let audio: HTMLAudioElement | null = null;
+let sharedAudio: HTMLAudioElement | null = null;
 let audioSynthRate = 1;
+let currentMarks: Mark[] = [];
 /** The phone's own voice is speaking the current sentence (no audio element then). */
 let system = false;
 let raf = 0;
 const cache = new Map<string, Promise<Spoken>>();
+
+/** Reuse a single Audio element across sentences so iOS/Android keep the media session alive when the screen locks. */
+function getAudioElement(): HTMLAudioElement {
+  if (!sharedAudio) {
+    sharedAudio = new Audio();
+    sharedAudio.preload = "auto";
+  }
+  return sharedAudio;
+}
 
 const progressKey = (owner: string) => `subcast-read:${owner}`;
 /** Where the reader stopped last time, if inside the article. */
@@ -62,7 +73,14 @@ function synth(text: string): Promise<Spoken> {
 function halt() {
   gen++;
   cancelAnimationFrame(raf);
-  if (audio) { audio.onended = null; audio.onerror = null; audio.pause(); audio = null; }
+  currentMarks = [];
+  if (audio) {
+    audio.onloadedmetadata = null;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio = null;
+  }
   if (system) { system = false; speechSynthesis.cancel(); }
 }
 
@@ -102,19 +120,46 @@ async function playFrom(i: number) {
       return;
     }
     if (i + 1 < sentences.length) synth(sentences[i + 1]).catch(() => {});
-    const el = new Audio(spoken.url);
+    const el = getAudioElement();
+    el.onloadedmetadata = null;
+    el.onended = null;
+    el.onerror = null;
+    el.src = spoken.url;
     el.defaultPlaybackRate = el.playbackRate = spoken.playbackRate;
     audioSynthRate = spoken.synthesisRate;
     audio = el;
-    let marks: Mark[] = [];
-    el.onloadedmetadata = () => { el.playbackRate = spoken.playbackRate; marks = estimateMarks(text, el.duration); };
+    currentMarks = [];
+    el.onloadedmetadata = () => {
+      if (g !== gen) return;
+      el.playbackRate = spoken.playbackRate;
+      currentMarks = estimateMarks(text, el.duration);
+    };
     el.onended = () => { set({ spoken: text.length }); if (g === gen) void playFrom(i + 1); };
     el.onerror = () => fail(new Error(t("音频播放失败")));
     await el.play();
     if (g !== gen) { el.pause(); return; }
     set({ state: "playing" });
-    ticker(el, () => marks, g);
+    ticker(el, () => currentMarks, g);
   } catch (e) { fail(e); }
+}
+
+/** Called when Android/iOS resumes the WebView after a screen-off/background transition. */
+export function resumeReadAlongAfterBackground() {
+  const { state, index, sentences } = useReadAlong.getState();
+  if (state !== "playing") return;
+  if (audio && audio.paused && !audio.ended) {
+    const g = gen;
+    const el = audio;
+    void el.play().then(() => {
+      if (g !== gen) return;
+      if (!currentMarks.length && Number.isFinite(el.duration) && el.duration > 0) {
+        currentMarks = estimateMarks(sentences[index] ?? "", el.duration);
+      }
+      ticker(el, () => currentMarks, g);
+    }).catch(() => {});
+  } else if (audio && !audio.paused) {
+    ticker(audio, () => currentMarks, gen);
+  }
 }
 
 function pauseEpisode() {
@@ -154,8 +199,8 @@ export function toggleReading() {
     void el.play().then(() => {
       if (g !== gen) return;
       set({ state: "playing" });
-      const marks = estimateMarks(sentences[index] ?? "", el.duration);
-      ticker(el, () => marks, g);
+      currentMarks = estimateMarks(sentences[index] ?? "", el.duration);
+      ticker(el, () => currentMarks, g);
     }).catch((e) => set({ state: "error", error: String(e?.message ?? e), errorAt: Date.now() }));
     return;
   }
@@ -182,3 +227,9 @@ useStore.subscribe((s, prev) => {
     }
   }
 });
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumeReadAlongAfterBackground();
+  });
+}

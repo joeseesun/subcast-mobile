@@ -69,8 +69,12 @@ class PlaybackService : Service() {
         private var graceExpireRunnable: Runnable? = null
         private var art: Pair<String, Bitmap>? = null
 
+        private fun isReadAloud(target: Info? = info): Boolean {
+            return target?.episodeId?.startsWith("readaloud:") == true
+        }
+
         fun shouldKeepWebViewActive(): Boolean {
-            return info?.playing == true && nativeAudio?.hasActivePlayer != true
+            return info?.playing == true && (isReadAloud() || nativeAudio?.hasActivePlayer != true)
         }
 
         fun beginBackgroundTransition(durationMs: Long = 3_500L) {
@@ -105,7 +109,7 @@ class PlaybackService : Service() {
         fun update(ctx: Context, i: Info) {
             if (i.playing) {
                 endBackgroundTransition()
-            } else if (nativeAudio?.hasActivePlayer != true && SystemClock.elapsedRealtime() < backgroundGraceUntilMs) {
+            } else if ((isReadAloud(i) || nativeAudio?.hasActivePlayer != true) && SystemClock.elapsedRealtime() < backgroundGraceUntilMs) {
                 pendingPausedInfo = i
                 return
             }
@@ -252,7 +256,7 @@ class PlaybackService : Service() {
             mainHandler.post { dispatchAction(action, position) }
             return
         }
-        val native = nativeAudio?.takeIf { it.hasActivePlayer }
+        val native = if (isReadAloud()) null else nativeAudio?.takeIf { it.hasActivePlayer }
         if (action == "snip") {
             onRemote?.invoke("snip", native?.currentTimeSeconds ?: position)
             return
