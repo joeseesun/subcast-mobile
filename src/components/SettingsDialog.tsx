@@ -29,7 +29,9 @@ import { ReadAloudSettings } from "./ReadAloud";
 import { DesktopAppCard } from "./DesktopAppCard";
 import { SyncSettings } from "./SyncSettings";
 import { MIMO_PLAN_ID } from "../lib/mimo";
+import { modelAsr } from "../lib/transcription";
 import { UpdateGroup } from "./AppUpdate";
+import { YouTubeAccess } from "./YouTubeAccess";
 
 /** One default model for translation and the guide; Q&A starts with it and can switch in the chat box. */
 function DefaultButton({ id, isDefault }: { id: string; isDefault: boolean }) {
@@ -223,11 +225,22 @@ function PlaybackSettings() {
 function TranscriptionSettings() {
   const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
   const engine = settings.cloudAsr[settings.asrEngine];
+  const modelEngine = modelAsr(settings);
   return <>
     <SettingGroup footer={t("查不到现成字幕时，可以用云端服务生成。")}>
-      <SettingSelect label={t("识别服务")} value={settings.asrEngine} options={ASR_SERVICES.map((a) => [a.id, t(a.name)] as const)}
-        onChange={(asrEngine) => void saveSettings({ asrEngine })} />
+      <SettingSelect label={t("识别服务")} value={settings.asrEngine} options={[
+        ["model", t("跟随当前 AI 模型")],
+        ...ASR_SERVICES.map((a) => [a.id, t(a.name)] as const),
+      ]} onChange={(asrEngine) => void saveSettings({ asrEngine })} />
     </SettingGroup>
+    {settings.asrEngine === "model" && <section className="setup-block provider-form">
+      <p className="setup-title">{t("跟随当前 AI 模型")}</p>
+      <p className="muted small">
+        {modelEngine
+          ? t("当前将使用 {name} 识别音频，直接复用 AI 模型里的 Key 和接口地址。", { name: t(modelEngine.name) })
+          : t("当前默认 AI 模型不提供音频识别，请改选下方的识别服务。")}
+      </p>
+    </section>}
     {engine && <CloudAsrEditor key={engine.id} a={engine} onChange={(value) => void saveSettings({ cloudAsr: { ...settings.cloudAsr, [value.id]: value } })} />}
   </>;
 }
@@ -270,6 +283,7 @@ function GeneralSettings() {
         catch (error) { notify(errorText(error)); }
       }}>{t("导出 OPML")}<Share size={17} aria-hidden /></button>
     </SettingGroup>
+    {!STORE && /iPad|iPhone|iPod|Android/i.test(navigator.userAgent) && <YouTubeAccess />}
     <SettingGroup title={t("网络")}>
       <form className="ios-setting-field" onSubmit={(e) => { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur(); void saveProxy(); }}>
         <label htmlFor="settings-proxy">{t("代理")}</label>
@@ -294,8 +308,10 @@ function CloudAsrEditor({ a, onChange }: { a: CloudAsr; onChange: (a: CloudAsr) 
       <SettingText label={t("模型")} value={a.model} onCommit={(model) => onChange({ ...a, model })} />
       {a.models.length > 1 && <SettingSelect label={t("可选模型")} value={a.model}
         options={[...new Set([a.model, ...a.models])].map((model) => [model, model] as const)} onChange={(model) => onChange({ ...a, model })} />}
-      {a.needsKey && <div><p className="setup-title">API Key</p><KeyField account={`asr.${a.id}`} /></div>}
-      {a.protocol === "deepseek" && <p className="muted small">{t("已在「AI 模型」里填过 DeepSeek Key 的话，这里可以留空。")}</p>}
+      {a.needsKey && <div><p className="setup-title">{a.id === MIMO_PLAN_ID ? "Token Plan Key" : "API Key"}</p><KeyField account={`asr.${a.id}`} /></div>}
+      {["deepseek", "mimo", MIMO_PLAN_ID, "openai", "siliconflow", "groq", "glm", "stepfun"].includes(a.id) && (
+        <p className="muted small">{t("已在「AI 模型」里填过对应 Key 的话，这里可以留空。")}</p>
+      )}
       <div className="row-actions">
         <span className="spacer" />
         {a.keyUrl && <button className="btn ghost sm" onClick={() => openUrl(a.keyUrl!)}><ExternalLink size={13} /> {t("获取 Key")}</button>}

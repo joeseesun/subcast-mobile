@@ -27,6 +27,7 @@ import { useLive } from "../lib/liveTranslate";
 import { machineFor, usePlaceholders } from "../lib/machinePlaceholder";
 import { pauseRefine, resumeRefine, useRefine } from "../lib/refineJob";
 import { untranslatedIndices } from "../lib/translationCheck";
+import { modelAsr, resolveAsr } from "../lib/transcription";
 import { providerFor, useStore } from "../store";
 import { ASR_SERVICES, CLOUD_ASR_MAIN, type Settings } from "../lib/settings";
 import { lang, t, tk, tr, useLang } from "../lib/i18n";
@@ -557,8 +558,15 @@ const autoStarted = new Set<string>();
 
 function AsrEngineSheet({ settings, onSelect, onClose }: { settings: Settings; onSelect: (value: string) => void; onClose: () => void }) {
   const choices = pickerCloud(settings);
+  const followed = modelAsr(settings);
   return (
     <MobileSheet title={t("选择识别方式")} onClose={onClose}>
+      {followed && (
+        <button key="model" aria-pressed={settings.asrEngine === "model"} onClick={() => { onClose(); selectionFeedback(); onSelect("cloud:model"); }}>
+          <span>{t("跟随当前 AI 模型")}（{t(followed.name)}）</span>
+          {settings.asrEngine === "model" && <Check className="row-check" />}
+        </button>
+      )}
       {choices.map((a) => {
         const selected = settings.asrEngine === a.id;
         return (
@@ -713,15 +721,22 @@ function NoTranscript({ ep, official, officialError }: { ep: Episode; official?:
   const { downloading, start, cancel } = useModelDownload(refresh);
   const [pickerMode, setPickerMode] = useState<"pick" | "switch" | "error" | null>(null);
   const model = models.find((m) => m.id === settings.asrModel) ?? models[0];
-  const cloud = settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
+  const cloud = settings.asrEngine === "model"
+    ? modelAsr(settings)
+    : settings.asrEngine !== "local" ? settings.cloudAsr[settings.asrEngine] : undefined;
   const [cloudKey, setCloudKey] = useState<boolean | null>(null);
   const settingsOpen = useStore((s) => s.settingsOpen);
   useEffect(() => {
+    let active = true;
     setCloudKey(null);
-    // DeepSeek recognition shares the Q&A key.
-    if (cloud?.needsKey && !settingsOpen) void Promise.all([api.hasApiKey(`asr.${cloud.id}`), cloud.protocol === "deepseek" ? api.hasApiKey("deepseek") : Promise.resolve(false)]).then(([a, b]) => setCloudKey(a || b));
-  }, [cloud?.id, settingsOpen]);
-  const missingKey = !!cloud?.needsKey && cloudKey === false;
+    if (settings.asrEngine !== "local" && !settingsOpen) {
+      void resolveAsr(settings).then(({ service, ready }) => {
+        if (active) setCloudKey(service ? ready : false);
+      });
+    }
+    return () => { active = false; };
+  }, [settings.asrEngine, settings.chatProvider, cloud?.id, settingsOpen]);
+  const missingKey = settings.asrEngine !== "local" && cloudKey === false;
   const pickEngine = (value: string) => {
     if (value === "more") { useStore.getState().openSettings("asr"); return; }
     const [kind, id] = value.split(":");

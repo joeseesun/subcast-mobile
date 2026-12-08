@@ -1,0 +1,51 @@
+:root {
+  color-scheme: light dark;
+  font: -apple-system-body;
+}
+
+body {
+  box-sizing: border-box;
+  width: 320px;
+  max-width: 100%;
+  margin: 0;
+  padding: 24px;
+  background: Canvas;
+  color: CanvasText;
+}
+
+h1 {
+  margin: 0 0 16px;
+  font: -apple-system-headline;
+}
+
+p {
+  margin: 0 0 16px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+button {
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 12px;
+  background: #2658c9;
+  color: white;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+button:focus-visible {
+  outline: 3px solid CanvasText;
+  outline-offset: 3px;
+}
+
+#status {
+  margin: 16px 0 0;
+}

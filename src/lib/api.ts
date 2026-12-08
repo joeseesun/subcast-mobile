@@ -67,7 +67,7 @@ export interface Transcript { episodeId: string; source: string; language: strin
 export interface SearchResult { title: string; author: string; cover?: string; feedUrl: string; genre?: string; episodes?: number; source?: "youtube" }
 export interface ModelInfo { id: string; name: string; sizeMb: number; note: string; installed: boolean; /** Another app's copy, used in place (no download). */ from?: string | null }
 export interface Provider { id: string; name: string; protocol: "openai" | "anthropic" | "cli"; baseUrl: string; model: string; needsKey: boolean; keyUrl?: string; models?: string[]; group?: "relay" | "provider" | "local" | "cli" }
-export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
+export interface CloudAsr { id: string; name: string; note: string; protocol: "doubao" | "openai" | "deepseek" | "mimo"; baseUrl: string; model: string; models: string[]; keyUrl?: string; needsKey: boolean; chunkSecs?: number }
 export interface ChatMessage { role: "user" | "assistant"; content: string; /** Which model wrote an answer, for display. */ model?: string }
 
 /** An episode saved for offline listening. */
@@ -98,6 +98,13 @@ export const api = {
       title: opts?.title,
     }),
   youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
+  youtubeAccessStatus: () => invoke<{ connected: boolean; importedAt: string | null }>("youtube_access_status"),
+  youtubeDisconnect: () => invoke<void>("youtube_disconnect"),
+  youtubeImportSession: (content: string) => invoke<{ connected: boolean; importedAt: string | null }>("youtube_import_session", { content }),
+  youtubeSignIn: () => invoke<{ connected: boolean; importedAt: string | null }>("youtube_sign_in"),
+  youtubeCheckAccess: (videoId: string) => invoke<{ title: string; captions: number; audioAvailable: boolean }>("youtube_check_access", { videoId }),
+  youtubeSafariSettings: () => invoke<void>("youtube_safari_settings"),
+  youtubeDiagnostics: () => invoke<string>("youtube_diagnostics"),
   refreshShow: (id: string) => invoke<Show>("refresh_show", { id }),
   refreshAll: () => invoke<{ shows: number; newEpisodes: number; skipped: boolean }>("refresh_all"),
   listShows: () => invoke<Show[]>("list_shows"),

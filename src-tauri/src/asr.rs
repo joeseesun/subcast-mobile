@@ -33,7 +33,7 @@ pub async fn download(url: &str, dest: &Path, cancel: &AtomicBool, mut progress:
     }
     file.flush().await?;
     drop(file);
-    if let Some(t) = total { if received < t { return Err(anyhow!("下载不完整")); } }
+    if received == 0 || total.is_some_and(|t| received < t) { return Err(anyhow!("下载不完整")); }
     tokio::fs::rename(&part, dest).await?;
     progress(received, total);
     Ok(())
@@ -62,6 +62,15 @@ pub struct WorkerResult {
 /// Decodes any supported audio file to 16 kHz mono 16-bit samples. Works through the file in blocks of about
 /// 30 s, so an hour of audio peaks at ~115 MB instead of holding the whole file at its own rate in f32.
 pub fn decode_16k_mono(path: &Path) -> Result<Vec<i16>> {
+    decode_audio(path, None)
+}
+
+#[allow(dead_code)]
+pub fn decode_prefix_16k_mono(path: &Path, seconds: u32) -> Result<Vec<i16>> {
+    decode_audio(path, Some(seconds))
+}
+
+fn decode_audio(path: &Path, limit: Option<u32>) -> Result<Vec<i16>> {
     use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -103,6 +112,14 @@ pub fn decode_16k_mono(path: &Path) -> Result<Vec<i16>> {
         let b = buf.as_mut().unwrap();
         b.copy_interleaved_ref(decoded);
         for frame in b.samples().chunks(channels) { block.push(frame.iter().sum::<f32>() / channels as f32); }
+        if let Some(seconds) = limit {
+            let maximum = seconds as usize * 16000;
+            if out.len() + block.len() * 16000 / rate as usize >= maximum {
+                flush(&mut block, &mut out, rate);
+                out.truncate(maximum);
+                break;
+            }
+        }
         if block.len() >= rate as usize * 30 { flush(&mut block, &mut out, rate); }
     }
     if !block.is_empty() { flush(&mut block, &mut out, rate); }

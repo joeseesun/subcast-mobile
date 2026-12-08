@@ -11,7 +11,8 @@ WHATS_NEW_ZH="${2:-}"
 WHATS_NEW_EN="${3:-}"
 source "$HOME/.appstoreconnect/subcast.env"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ARCHIVE="$ROOT/src-tauri/gen/apple/build/subcast-mobile_iOS.xcarchive"
+APPLE_PROJECT="$ROOT/src-tauri/gen/apple"
+ARCHIVE="$APPLE_PROJECT/build/subcast-mobile_iOS.xcarchive"
 OPTS="$(mktemp -t subcast-export).plist"
 EXPORT_DIR="$(mktemp -d)"
 # Keep CFBundleShortVersionString pinned to the open, approved TestFlight train (1.0.2; 1.0.0 is already live on the App Store) so external 公开测试 avoids Beta App Review.
@@ -19,13 +20,19 @@ TESTFLIGHT_VERSION="${TESTFLIGHT_VERSION:-1.0.2}"
 cd "$ROOT"
 ORIG_VERSION=$(node -p 'require("./src-tauri/tauri.conf.json").version')
 restore_version() {
+  local status=$?
   rm -rf "$OPTS" "$EXPORT_DIR"
   node -e "const f='src-tauri/tauri.conf.json',c=require('./'+f);if(c.version!==process.argv[1]){c.version=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(c,null,2)+'\n')}" "$ORIG_VERSION"
+  if command -v xcodegen >/dev/null 2>&1; then
+    xcodegen generate --spec "$APPLE_PROJECT/project.yml" >/dev/null 2>&1 || true
+  fi
+  exit "$status"
 }
 trap restore_version EXIT
 
 node -e "const f='src-tauri/tauri.conf.json',c=require('./'+f);c.version=process.argv[1];c.bundle.iOS.bundleVersion=process.argv[2];require('fs').writeFileSync(f,JSON.stringify(c,null,2)+'\n')" "$TESTFLIGHT_VERSION" "$BUILD"
 # The store edition: YouTube only through YouTube's own player, never downloaded (see src/lib/edition.ts).
+xcodegen generate --spec "$APPLE_PROJECT/project-base.yml"
 VITE_STORE=1 npx tauri ios build --archive-only --export-method app-store-connect --features store
 
 ARCHIVE_PLIST="$ARCHIVE/Products/Applications/SubCast.app/Info.plist"

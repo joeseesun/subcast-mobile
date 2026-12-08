@@ -107,6 +107,7 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
     private var pluginWebView: WebView? = null
     private var pdfWebView: WebView? = null
     private val podcast by lazy { PodcastAudio(activity.applicationContext) }
+    private val youtubeAccess by lazy { YouTubeSession(activity) }
 
     companion object {
         private val pendingUrls = mutableListOf<String>()
@@ -229,6 +230,14 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onStop() {
         podcast.saveCheckpoint(force = true)
+    }
+
+    @Command
+    fun youtubeSession(invoke: Invoke) {
+        val args = invoke.parseArgs(YouTubeSessionArgs::class.java)
+        runOnMain {
+            youtubeAccess.execute(invoke, args)
+        }
     }
 
     @Command
