@@ -67,5 +67,5 @@ xcrun altool --upload-package "$EXPORT_DIR/SubCast.ipa" \
 echo "Uploaded build $BUILD. It reaches 内部测试 automatically once Apple finishes processing."
 if [[ "${SKIP_EXTERNAL:-0}" != "1" ]]; then
   echo "Waiting for build $BUILD processing and submitting to external TestFlight (公开测试)..."
-  node "$ROOT/scripts/testflight-external.mjs" "$BUILD" "$WHATS_NEW_ZH" "$WHATS_NEW_EN"
+  TESTFLIGHT_VERSION="$TESTFLIGHT_VERSION" node "$ROOT/scripts/testflight-external.mjs" "$BUILD" "$WHATS_NEW_ZH" "$WHATS_NEW_EN"
 fi

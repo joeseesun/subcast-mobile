@@ -95,11 +95,13 @@ async function asc(method, apiPath, body, allowStatuses = []) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function findProcessedBuild(appId, buildVersion) {
+  const trainVersion = process.env.TESTFLIGHT_VERSION || "";
+  const trainFilter = trainVersion ? `&filter[preReleaseVersion.version]=${encodeURIComponent(trainVersion)}` : "";
   const deadline = Date.now() + MAX_WAIT_MS;
   while (true) {
     const { data } = await asc(
       "GET",
-      `/v1/builds?filter[app]=${encodeURIComponent(appId)}&filter[version]=${encodeURIComponent(buildVersion)}&sort=-uploadedDate&limit=1&include=buildBetaDetail,betaGroups,betaBuildLocalizations,betaAppReviewSubmission,preReleaseVersion`,
+      `/v1/builds?filter[app]=${encodeURIComponent(appId)}&filter[version]=${encodeURIComponent(buildVersion)}${trainFilter}&sort=-uploadedDate&limit=1&include=buildBetaDetail,betaGroups,betaBuildLocalizations,betaAppReviewSubmission,preReleaseVersion`,
     );
     const build = data?.data?.[0];
     if (build) {
