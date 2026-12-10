@@ -202,10 +202,14 @@ function YouTubeAudio({ audio, videoId, onRetrySource }: { audio: Episode; video
   const [attempt, setAttempt] = useState(0);
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
+  const renewed = useRef(false);
   const pending = useStore((s) => s.playWhenReady === audio.id);
+  const playing = useStore((s) => s.current?.id === audio.id && s.playing);
   const [started, setStarted] = useState(false);
   const loadingSince = useStore((s) => s.current?.id === audio.id ? s.loadingSince : null);
   useEffect(() => { if (pending) setStarted(true); }, [pending]);
+  useEffect(() => { renewed.current = false; }, [videoId]);
+  useEffect(() => { if (playing) renewed.current = false; }, [playing]);
   useEffect(() => {
     if (!started || !loadingSince || failed) return;
     // Include relay and decoder startup, not only the resolver request.
@@ -224,11 +228,26 @@ function YouTubeAudio({ audio, videoId, onRetrySource }: { audio: Episode; video
   }, [videoId, attempt, started]);
   if (failed) return <AudioFailed ep={audio} asked={!!loadingSince} reason={t("这集暂时取不到音轨，可以切回视频")} onRetry={() => {
     if (onRetrySource()) return;
+    renewed.current = false;
     setUrl(undefined);
     setFailed(false);
     setAttempt((n) => n + 1);
   }} />;
-  return url ? <WebAudio audio={audio} override={url} onFail={() => setFailed(true)} /> : null;
+  return url ? <WebAudio audio={audio} override={url} onFail={() => {
+    // Signed YouTube audio URLs expire after ~6 hours paused: silently renew once and resume.
+    if (!renewed.current) {
+      renewed.current = true;
+      const s = useStore.getState();
+      if (s.current?.id === audio.id && (s.playing || s.loadingSince || s.playWhenReady === audio.id)) {
+        s.set({ playWhenReady: audio.id });
+        waiting(true);
+      }
+      setUrl(undefined);
+      setAttempt((n) => n + 1);
+      return;
+    }
+    setFailed(true);
+  }} /> : null;
 }
 
 type AudioRoute = "system-local" | "system" | "system-relay" | "web" | "web-original" | "web-relay";
