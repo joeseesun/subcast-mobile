@@ -388,17 +388,60 @@ impl StreamUse {
     }
 }
 
+/// Verifies that an audio URL serves full/open-range playback rather than YouTube's 1 MiB PO-token wall
+/// (which returns 206 for tiny prefix probes like `bytes=0-1`, but 403 for `HEAD`, full `GET`, or `Range: bytes=0-`).
+pub async fn audio_url_playable(url: &str, ua: &str) -> bool {
+    let apply = |mut req: reqwest::RequestBuilder| {
+        req = req.header("Accept-Encoding", "identity");
+        if !ua.trim().is_empty() {
+            req = req.header("User-Agent", ua);
+        }
+        req
+    };
+    let is_media = |r: &reqwest::Response| {
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !ct.starts_with("text/")
+    };
+    let wait = std::time::Duration::from_secs(6);
+    match tokio::time::timeout(wait, apply(net::client().head(url)).send()).await {
+        Ok(Ok(r)) if r.status().is_success() => return is_media(&r),
+        Ok(Ok(r)) if matches!(r.status().as_u16(), 405 | 501) => {}
+        _ => return false,
+    }
+    matches!(
+        tokio::time::timeout(wait, apply(net::client().get(url).header("Range", "bytes=0-")).send()).await,
+        Ok(Ok(r)) if r.status().is_success() && is_media(&r)
+    )
+}
+
 pub async fn streams(video_id: &str, purpose: StreamUse) -> Result<Streams> {
     #[cfg(all(any(target_os = "ios", target_os = "android"), not(feature = "store")))]
     {
         if !matches!(purpose, StreamUse::Hls) {
             if let Ok(resolved) = crate::youtube_session::resolve(video_id).await {
-                let out = Streams {
-                    hls: None,
-                    mp4: resolved["mp4Url"].as_str().map(str::to_string),
-                    audio: resolved["audioUrl"].as_str().map(str::to_string),
-                    ua: resolved["agent"].as_str().unwrap_or(net::UA).to_string(),
-                };
+                let ua = resolved["agent"].as_str().unwrap_or(net::UA).to_string();
+                let mp4 = resolved["mp4Url"].as_str().map(str::to_string);
+                let mut audio = resolved["audioUrl"].as_str().map(str::to_string);
+                if matches!(purpose, StreamUse::Audio) {
+                    if let Some(ref a) = audio {
+                        if !audio_url_playable(a, &ua).await {
+                            audio = None;
+                        }
+                    }
+                    if audio.is_none() {
+                        if let Some(ref m) = mp4 {
+                            if audio_url_playable(m, &ua).await {
+                                audio = Some(m.clone());
+                            }
+                        }
+                    }
+                }
+                let out = Streams { hls: None, mp4, audio, ua };
                 if purpose.accepts(&out) {
                     return Ok(out);
                 }
@@ -457,8 +500,22 @@ async fn resolve_stream(video_id: &str, purpose: StreamUse, name: String, versio
         .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4")) && f["url"].is_string()).collect();
     // The original-language track when the video has dubs; the highest bitrate otherwise.
     let original = audios.iter().filter(|f| f["audioTrack"]["displayName"].as_str().is_some_and(|n| n.to_lowercase().contains("original"))).max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0));
-    let audio = original.or_else(|| audios.iter().filter(|f| f["audioTrack"].is_null() || f["audioTrack"]["audioIsDefault"].as_bool() == Some(true)).max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0)))
+    let mut audio = original.or_else(|| audios.iter().filter(|f| f["audioTrack"].is_null() || f["audioTrack"]["audioIsDefault"].as_bool() == Some(true)).max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0)))
         .or_else(|| audios.iter().max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))).and_then(|f| url_of(f));
+    if matches!(purpose, StreamUse::Audio) {
+        if let Some(ref a) = audio {
+            if !audio_url_playable(a, &ua).await {
+                audio = None;
+            }
+        }
+        if audio.is_none() {
+            if let Some(ref m) = mp4 {
+                if audio_url_playable(m, &ua).await {
+                    audio = Some(m.clone());
+                }
+            }
+        }
+    }
     let out = Streams { hls: sd["hlsManifestUrl"].as_str().map(str::to_string), mp4, audio, ua };
     if purpose.accepts(&out) { return Ok(out); }
     Err(anyhow!("YouTube 没有给出可直接播放的地址"))
