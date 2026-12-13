@@ -28,7 +28,9 @@ Understand overseas podcasts and YouTube on your phone: bilingual subtitles, dee
 - 内置乔木精读：精选播客有现成的中文精读、原文稿和豆包朗读。
 - 看 AI 导读快速了解一期讲了什么，或者直接提问，回答里的时间戳点一下就跳回原话。
 
-现在还没有上架应用商店（TestFlight 在准备中）。想用的话，按下面的步骤自己编译安装到手机上。
+**iPhone / iPad** · [在美区 App Store 下载 SubCast](https://apps.apple.com/us/app/subcast-bilingual-podcasts/id6836273198)
+
+下方提供 iOS 和 Android 的自行编译步骤。
 
 ## 核心能力
 
@@ -199,7 +201,9 @@ echo '{"n":3,"click":".m-ep-top .play-btn"}' > public/__nav.json
 - AI summaries and Q&A with your own API key; timestamps in answers jump back to the source.
 - Background playback, lock-screen and notification controls, bilingual subtitles in iOS full screen, offline downloads, four interface languages.
 
-It is not in the app stores yet (TestFlight is being prepared), so build it yourself:
+**iPhone / iPad** · [Download SubCast from the U.S. App Store](https://apps.apple.com/us/app/subcast-bilingual-podcasts/id6836273198)
+
+To build from source for iOS or Android, clone the repository and install dependencies.
 
 ```bash
 git clone https://github.com/joeseesun/subcast-mobile.git && cd subcast-mobile && npm install
